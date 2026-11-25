@@ -39,7 +39,7 @@ def _env_cfg(task: str, overrides=()):
 
 
 def test_every_task_has_every_backend():
-    assert len(PHYSX_TASKS) == 14
+    assert len(PHYSX_TASKS) == 26
     for task in PHYSX_TASKS:
         for backend in BACKENDS:
             assert _task_id(task, backend) in gym.registry
