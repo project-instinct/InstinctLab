@@ -25,6 +25,9 @@ class InstinctRlActorCriticCfg:
     activation: str = MISSING
     """The activation function for the actor and critic networks."""
 
+    critic_obs_groups: list[str] | None = None
+    """Optional observation group name per critic when using multiple critics with distinct inputs."""
+
 
 @configclass
 class InstinctRlActorCriticRecurrentCfg(InstinctRlActorCriticCfg):
@@ -218,10 +221,71 @@ class InstinctRlPpoAlgorithmCfg:
     Default: 1e-12 to prevent numerical instability.
     """
 
+    value_mask_group: str | None = None
+    """Optional observation group ``(N, num_rewards)`` indicating which critic/reward column applies to each env."""
+
+    critic_learning_rates: list[float | None] | None = None
+    """Optional per-critic fixed learning rates (``None`` follows the adaptive PPO learning rate)."""
+
+    critic_warmup_iterations: list[int] | None = None
+    """Optional per-critic warmup iterations during which that critic's envs are excluded from the actor surrogate."""
+
+    critic_value_clipping: list[bool] | None = None
+    """Optional per-critic value clipping flags (off during warmup)."""
+
+    bootstrap_time_outs: bool = True
+    """Bootstrap the value of time-out terminations into the reward (False: a time-out ends the return like a failure,
+    as ACP stage 3 does)."""
+
+
+@configclass
+class InstinctRlContactPlannerPpoAlgorithmCfg(InstinctRlPpoAlgorithmCfg):
+    """Configuration for ``ContactPlannerPPO``: PPO plus a contact planner trained from hindsight samples.
+
+    See ``instinct_rl.algorithms.planner.PlannerAlgoMixin`` for the meaning of every ``planner_*`` field.
+    """
+
+    class_name: str = "ContactPlannerPPO"
+
+    planner_class_name: str = "AttentionContactPlanner"
+    """``AttentionContactPlanner`` or the baseline ``MlpContactPlanner`` (or ``"module.path:Class"``)."""
+
+    planner_kwargs: dict = MISSING
+    """Planner constructor arguments, besides ``input_segments``."""
+
+    planner_obs_group: str = "planner"
+    planner_target_components: list[str] = ["contact_targets"]
+    planner_gate_group: str = "contact_source"
+    planner_critic_targets: list[tuple[str, tuple[str, ...]]] | None = None
+    planner_target_noise: float = 0.0
+    planner_positions_feedback_key: str = "planned_contacts"
+    planner_occupancy_feedback_key: str = "planned_occupancy"
+    planner_samples_key: str = "planner_samples"
+    planner_optimizer_class_name: str = "Adam"
+    planner_optimizer_kwargs: dict = {"lr": 1e-4}
+    planner_max_grad_norm: float | None = None
+    planner_num_updates: int = 10
+    planner_batch_size: int = 4096
+    planner_accumulation_steps: int = 8
+    planner_min_samples: int = 1000
+    planner_replay_capacity: int = 100_000
+    planner_replay_num_partitions: int | None = None
+    planner_replay_partition_capacity: int = 2000
+    planner_warmup_iterations: int = 0
+    planner_init_updates: int = 0
+    planner_ref_replay_kwargs: dict | None = None
+    """Reference-sample replay options (e.g. ``eviction="episodic_quality"``); None keeps the FIFO / partitioned
+    replay given by ``planner_replay_*``."""
+    planner_goal_replay_kwargs: dict | None = None
+    """Goal-sample replay options (``buffer_id`` 1 samples); None: no goal replay."""
+    planner_replay_device: str | None = None
+    planner_replay_checkpoint: str = "latest"
+
 
 @configclass
 class InstinctRlNormalizerCfg:
     class_name: str = "EmpiricalNormalization"
+    until: int | None = None
 
 
 @configclass
