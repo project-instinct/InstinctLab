@@ -41,10 +41,15 @@ from instinctlab.tasks.utils.backends import backend_viewers, physics_preset
 from instinctlab.tasks.utils.newton import InstinctNewtonBackendCfg, InstinctNewtonVisualizerCfg
 from instinctlab.utils.urdf import urdf_importer_link_prim_path
 
-MOTION_FOLDER = os.path.expanduser("~/Datasets/ACP-TerrainContacts_G1")
+_DEFAULT_MOTION_FOLDER = os.path.expanduser("~/Datasets/ACP-TerrainContacts_G1")
 # PHP clips only (196 of 206; the 10 Deep-Wholebody-Parkour clips and their 6 terrains left out, user decision of
 # 2026-11-13). The full set is "metadata.yaml" in the same folder.
-METADATA_YAML = os.environ.get("ACP_METADATA_YAML", os.path.join(MOTION_FOLDER, "metadata_php.yaml"))
+METADATA_YAML = os.environ.get("ACP_METADATA_YAML", os.path.join(_DEFAULT_MOTION_FOLDER, "metadata_php.yaml"))
+MOTION_FOLDER = (
+    os.path.dirname(os.path.expanduser(METADATA_YAML))
+    if "ACP_METADATA_YAML" in os.environ
+    else _DEFAULT_MOTION_FOLDER
+)
 TERRAIN_SIZE = (14.0, 12.0)  # must match the size used by scripts/acp/php_to_instinct.py
 CONTACT_BODIES = [
     "left_ankle_roll_link",
@@ -308,8 +313,11 @@ class G1ACPTrackerEnvCfg(G1PerceptiveShadowingEnvCfg):
         generator.size = TERRAIN_SIZE
         generator.curriculum = True
         # the perceptive task points the motion and its terrains at <path>/metadata.yaml; use the ACP clip list
+        motion_root = os.path.dirname(os.path.expanduser(METADATA_YAML))
         for motion in self.scene.motion_reference.motion_buffers.values():
+            motion.path = motion_root
             motion.metadata_yaml = METADATA_YAML
+        generator.sub_terrains["motion_matched"].path = motion_root
         generator.sub_terrains["motion_matched"].metadata_yaml = METADATA_YAML
         generator.num_rows = _num_terrains(METADATA_YAML)
         generator.num_cols = 2
