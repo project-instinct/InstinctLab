@@ -231,6 +231,8 @@ def _process(job):
     terrain = trimesh.load(terrain_file, force="mesh")
     flag, pos = annotate(motion, terrain, _WORKER["chain"], _WORKER["body_points"], params)
     os.makedirs(os.path.dirname(tgt_npz), exist_ok=True)
+    for key in ("contact_body_names", "contact_flag", "contact_pos_w"):
+        motion.pop(key, None)
     np.savez(
         tgt_npz,
         **motion,
