@@ -190,8 +190,12 @@ def annotate(motion, terrain, chain, body_points, params):
     query = trimesh.proximity.ProximityQuery(terrain)
     for b, (body, p) in enumerate(points.items()):
         num_points = p.shape[1]
-        closest, _, triangle = query.on_surface(p.reshape(-1, 3))
-        signed = np.einsum("ni,ni->n", p.reshape(-1, 3) - closest, terrain.face_normals[triangle])
+        pts = p.reshape(-1, 3)
+        closest, euclid_dist, triangle = query.on_surface(pts)
+        dot_normal = np.einsum("ni,ni->n", pts - closest, terrain.face_normals[triangle])
+        # For outside points (including limbs hovering past a convex box edge where dot_normal ~ 0),
+        # use true positive Euclidean distance; for penetrating points keep signed depth along the normal.
+        signed = np.where(dot_normal >= -1e-6, euclid_dist, dot_normal)
         signed = signed.reshape(num_frames, num_points)
         closest = closest.reshape(num_frames, num_points, 3)
         best = np.argmin(signed, axis=1)

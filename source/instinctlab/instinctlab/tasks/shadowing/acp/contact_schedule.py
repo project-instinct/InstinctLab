@@ -109,7 +109,8 @@ class ContactScheduleCommand(CommandTerm):
         pass
 
     def _resample_command(self, env_ids: Sequence[int]):
-        pass
+        self._dropped[env_ids] = False
+        self._dropout_target_w[env_ids] = float("nan")
 
     def _update_command(self):
         num_bodies = len(self.body_names)

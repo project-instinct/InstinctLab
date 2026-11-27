@@ -487,6 +487,7 @@ def test_config_parity_inheritance_and_runner_cfgs(tmp_path, monkeypatch):
     assert planner_env.scene.contact_forces.max_contact_data_count_per_prim == 8
     assert planner_env.contact_labeler.contact_point is True
     assert planner_env.contact_labeler.partition_samples is True
+    assert planner_env.observations.contact_source.planner_gate.params["per_episode"] is True
     assert planner_env.terminations.base_pos_too_far.params["vel_scale"] == 0.5
     assert planner_env.observations.planner.joint_pos.params["asset_cfg"].joint_names == list(
         G1_29DOF_POLICY_JOINT_ORDER_V1
@@ -504,6 +505,7 @@ def test_config_parity_inheritance_and_runner_cfgs(tmp_path, monkeypatch):
     assert finetune_env.rewards.goal_rewards.move2goal.params["v_max"] == 2.0
     assert finetune_env.commands.goal_reaching.use_terrain_masks is True
     assert finetune_env.contact_labeler.dual_buffer is True
+    assert finetune_env.contact_labeler.num_slots >= finetune_env.scene.num_envs
     assert finetune_env.contact_labeler.goal_admission_requires_no_termination is False
     assert finetune_env.terminations.base_pos_too_far.params["func_params"]["vel_scale"] == 0.5
     assert "vel_scale" not in finetune_env.terminations.base_pos_too_far.params
@@ -513,6 +515,15 @@ def test_config_parity_inheritance_and_runner_cfgs(tmp_path, monkeypatch):
         finetune_env.observations.critic_goal.joint_pos.params["asset_cfg"]
         is not finetune_env.observations.critic_goal.joint_vel.params["asset_cfg"]
     )
+    # HookHand URDF wired across Stage 1, Stage 2, and Stage 3 without mutating POPSICLE_CFG
+    from instinctlab.assets.unitree_g1 import G1_29DOF_TORSOBASE_HOOKHAND_CFG, G1_29DOF_TORSOBASE_POPSICLE_CFG
+
+    assert G1_29DOF_TORSOBASE_POPSICLE_CFG.spawn.asset_path.endswith("g1_29dof_torsobase_popsicle.urdf")
+    assert G1_29DOF_TORSOBASE_HOOKHAND_CFG.spawn.asset_path.endswith("g1_29dof_torsobase_hookHand.urdf")
+    assert os.path.isfile(G1_29DOF_TORSOBASE_HOOKHAND_CFG.spawn.asset_path)
+    for stage_cfg in (tracker_env, planner_env, finetune_env):
+        assert stage_cfg.scene.robot.spawn.asset_path.endswith("g1_29dof_torsobase_hookHand.urdf")
+        assert stage_cfg.scene.motion_reference.robot_model_path.endswith("g1_29dof_torsobase_hookHand.urdf")
     # All three PLAY configs attach backend_viewers (resolving to viser on ovphysx)
     from instinctlab.tasks.utils.backends import select_backend
 
@@ -656,3 +667,289 @@ def test_rollout_utils_planner_step():
     # (0 + 3) * 2 + 1 = 7
     torch.testing.assert_close(out_obs, torch.full((2, 4), 7.0))
     assert "planned_contacts" in feedback_received
+
+
+# -- Regression tests for confirmed ACP fixes ---------------------------------------------------
+
+
+def test_directional_slope_terrain_is_continuous_watertight_ramp():
+    """directional_slope_terrain produces a continuous watertight inclined ramp (no staircase steps)."""
+    cfg = procedural_terrains.DirectionalSlopeTerrainCfg(
+        size=(14.0, 12.0), slope_range=(0.04, 0.35), roughness_range=(0.0, 0.04)
+    )
+    # Difficulty 0.0: rough=0.0 -> strictly linear inclined ramp with zero steps
+    meshes0, origin0 = procedural_terrains.directional_slope_terrain(0.0, cfg)
+    ramp0 = meshes0[1]
+    assert ramp0.is_watertight
+    assert ramp0.is_winding_consistent
+    assert ramp0.volume > 0.0
+    merged0 = trimesh.util.concatenate(meshes0)
+    x0 = 7.0 - 1.5
+    ramp_len = 3.2
+    total_h0 = ramp_len * math.tan(0.04)
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        x = x0 + frac * ramp_len
+        h = procedural_terrains.surface_height(merged0, np.array([x, 6.0]))
+        assert h == pytest.approx(frac * total_h0, abs=1e-4)
+    # Interior ramp top faces must all be tilted (not flat horizontal stair treads or vertical risers)
+    top_centroids_x = ramp0.triangles_center[:, 0]
+    top_normals = ramp0.face_normals
+    interior_top = (top_centroids_x > x0 + 1e-3) & (top_centroids_x < x0 + ramp_len - 1e-3) & (top_normals[:, 2] > 0.1)
+    assert interior_top.any()
+    assert (top_normals[interior_top, 0] < -0.02).all(), "ramp top faces should tilt upward in +x"
+
+    # Difficulty 1.0: rough=0.04 -> watertight, monotonically bounded around the linear ramp
+    meshes1, _ = procedural_terrains.directional_slope_terrain(1.0, cfg)
+    ramp1 = meshes1[1]
+    assert ramp1.is_watertight
+    assert ramp1.is_winding_consistent
+    assert ramp1.volume > 0.0
+    total_h1 = ramp_len * math.tan(0.35)
+    for frac in (0.2, 0.5, 0.8):
+        x = x0 + frac * ramp_len
+        h = procedural_terrains.surface_height(trimesh.util.concatenate(meshes1), np.array([x, 6.0]))
+        assert abs(h - frac * total_h1) <= 0.045
+
+
+def test_dataset_goal_terrain_raycasts_origin_z_on_shifted_mesh(tmp_path):
+    """dataset_goal_terrain shifts border to z=0 and raycasts the shifted mesh at start_xy for origin[2]."""
+    # Build a terrain mesh with border at z=2.0 and an elevated start platform at (-2.0, 0.0) with z=2.6
+    base = procedural_terrains._box(-7.0, 7.0, -6.0, 6.0, 1.8, 2.0)
+    platform = procedural_terrains._box(-3.0, -1.0, -1.0, 1.0, 2.0, 2.6)
+    mesh = trimesh.util.concatenate([base, platform])
+    terrain_path = tmp_path / "terrain.stl"
+    mesh.export(terrain_path)
+
+    motion_path = tmp_path / "php-motions-low-climb-76-v1" / "clip0.npz"
+    motion_path.parent.mkdir(parents=True)
+    np.savez(motion_path, base_pos_w=np.array([[-2.0, 0.0, 3.4]]))
+
+    meta_path = tmp_path / "metadata.yaml"
+    meta_path.write_text(
+        yaml.safe_dump(
+            {
+                "terrains": [{"terrain_id": 0, "terrain_file": "terrain.stl"}],
+                "motion_files": [{"terrain_id": 0, "motion_file": "php-motions-low-climb-76-v1/clip0.npz"}],
+            }
+        )
+    )
+    cfg = procedural_terrains.DatasetGoalTerrainCfg(
+        size=(14.0, 12.0),
+        terrain_name="dataset_climbs",
+        path=str(tmp_path),
+        metadata_yaml=str(meta_path),
+        categories=["php-motions-low-climb-76-v1"],
+    )
+    meshes, origin = procedural_terrains.dataset_goal_terrain(0.0, cfg)
+    # After shifting by -border_height (~-2.0), start platform top is ~0.6 (definitely not -2.0 underground!)
+    expected_z = procedural_terrains.surface_height(meshes[0], origin[:2])
+    assert origin[2] == pytest.approx(expected_z, abs=1e-5)
+    assert origin[2] > 0.4, f"expected elevated platform height > 0.4, got {origin[2]}"
+
+
+def test_flat_patch_sampling_x_and_z_ranges_never_sample_pit_floors():
+    """Real Isaac Lab find_flat_patches lands on intended far landings / box tops and never on pit floors."""
+    from isaaclab.terrains.utils import find_flat_patches
+    from isaaclab.utils.warp import convert_to_warp_mesh
+
+    from instinctlab.tasks.shadowing.acp.config.g1.acp_finetune_cfg import _procedural_sub_terrains
+
+    subs = _procedural_sub_terrains()
+    size = (14.0, 12.0)
+    for name, cfg in subs.items():
+        if name.startswith("dataset_"):
+            continue
+        cfg.size = size
+        patch_cfg = cfg.flat_patch_sampling["target"]
+        for diff in (0.0, 1.0):
+            meshes, origin = cfg.function(diff, cfg)
+            mesh = trimesh.util.concatenate(meshes)
+            # Mirror TerrainGenerator._get_terrain_mesh centering transform
+            tf = np.eye(4)
+            tf[0:2, -1] = (-size[0] * 0.5, -size[1] * 0.5)
+            mesh.apply_transform(tf)
+            centered_origin = origin + tf[:3, -1]
+
+            wp_mesh = convert_to_warp_mesh(mesh.vertices, mesh.faces, device="cpu")
+            # find_flat_patches returns offsets relative to centered_origin
+            offsets = find_flat_patches(
+                wp_mesh=wp_mesh,
+                origin=centered_origin,
+                num_patches=patch_cfg.num_patches,
+                patch_radius=patch_cfg.patch_radius,
+                x_range=patch_cfg.x_range,
+                y_range=patch_cfg.y_range,
+                z_range=patch_cfg.z_range,
+                max_height_diff=patch_cfg.max_height_diff,
+            )
+            pts_tile = offsets + torch.tensor(centered_origin, dtype=torch.float32)
+            assert pts_tile.shape == (patch_cfg.num_patches, 3)
+
+            if name in ("gaps", "double_stones", "beam_pallets"):
+                assert float(pts_tile[:, 2].min()) > -0.4, f"{name} sampled pit floor: {pts_tile[:, 2]}"
+                assert torch.allclose(pts_tile[:, 2], torch.zeros_like(pts_tile[:, 2]), atol=0.05)
+            if name == "box_ascent":
+                expected_h = 0.15 + diff * (1.00 - 0.15)
+                assert torch.allclose(pts_tile[:, 2], torch.full_like(pts_tile[:, 2], expected_h), atol=0.05)
+                assert float(pts_tile[:, 0].min()) >= 0.4 - 1e-4
+            if name == "box_descent":
+                assert torch.allclose(pts_tile[:, 2], torch.zeros_like(pts_tile[:, 2]), atol=0.05)
+                assert float(pts_tile[:, 0].min()) >= 0.4 - 1e-4
+            if name in ("stairs_up", "walled_stairs"):
+                expected_h = 7 * (0.05 + diff * (0.25 - 0.05))
+                assert torch.allclose(pts_tile[:, 2], torch.full_like(pts_tile[:, 2], expected_h), atol=0.05)
+                assert float(pts_tile[:, 0].min()) >= 1.8 - 1e-4
+            if name == "stairs_down":
+                assert torch.allclose(pts_tile[:, 2], torch.zeros_like(pts_tile[:, 2]), atol=0.05)
+                assert float(pts_tile[:, 0].min()) >= 1.8 - 1e-4
+            if name == "slope_rough":
+                expected_h = 3.2 * math.tan(0.04 + diff * (0.35 - 0.04))
+                assert torch.allclose(pts_tile[:, 2], torch.full_like(pts_tile[:, 2], expected_h), atol=0.05)
+                assert float(pts_tile[:, 0].min()) >= 1.8 - 1e-4
+
+
+def test_move2goal_gz_gating():
+    """When inside success_radius horizontally, move2goal uses g_z = ((v_z * sign(dz) > 0.1) | (|dz| < 0.2))."""
+    n = 6
+    cmd = goal_reaching.GoalReachingCommand.__new__(goal_reaching.GoalReachingCommand)
+    cmd._env = SimpleNamespace(num_envs=n, device=torch.device("cpu"))
+    cmd.cfg = goal_reaching.GoalReachingCommandCfg(use_terrain_masks=False, success_radius=0.5)
+    # All 6 envs are horizontally within success_radius (dx=0.1 < 0.5)
+    cmd.goal_pos_w = torch.tensor(
+        [
+            [0.1, 0.0, 1.5],  # dz = +0.5, v_z = 0.0  -> g_z = 0.0
+            [0.1, 0.0, 1.5],  # dz = +0.5, v_z = +0.2 -> g_z = 1.0
+            [0.1, 0.0, 1.5],  # dz = +0.5, v_z = -0.3 -> g_z = 0.0 (wrong direction)
+            [0.1, 0.0, 0.5],  # dz = -0.5, v_z = -0.2 -> g_z = 1.0 (moving down toward lower goal)
+            [0.1, 0.0, 0.5],  # dz = -0.5, v_z = +0.2 -> g_z = 0.0 (moving up away from lower goal)
+            [0.1, 0.0, 1.15],  # dz = +0.15 (|dz| < 0.2), v_z = 0.0 -> g_z = 1.0
+        ]
+    )
+    root_pos = torch.tensor([[0.0, 0.0, 1.0]] * n)
+    root_vel = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.2],
+            [0.0, 0.0, -0.3],
+            [0.0, 0.0, -0.2],
+            [0.0, 0.0, 0.2],
+            [0.0, 0.0, 0.0],
+        ]
+    )
+    robot = SimpleNamespace(
+        data=SimpleNamespace(
+            root_pos_w=SimpleNamespace(torch=root_pos),
+            root_lin_vel_w=SimpleNamespace(torch=root_vel),
+        )
+    )
+    env = SimpleNamespace(
+        num_envs=n,
+        device=torch.device("cpu"),
+        scene={"robot": robot},
+        command_manager=SimpleNamespace(get_term=lambda name: cmd),
+    )
+    rew = goal_reaching.move2goal(env, "goal_reaching", v_max=2.0)
+    assert rew.tolist() == [0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+
+
+def test_cut_step_requires_qualifying_height():
+    """GoalReachingCommand.cut_step only latches when both d_xy < cut_radius AND |dz| < z_tolerance."""
+    n = 2
+    robot_pos = torch.tensor([[0.0, 0.0, 0.5], [0.0, 0.0, 1.0]])  # env 0 = ref, env 1 = goal
+    robot = SimpleNamespace(data=SimpleNamespace(root_pos_w=SimpleNamespace(torch=robot_pos)))
+    env = SimpleNamespace(
+        num_envs=n,
+        device=torch.device("cpu"),
+        step_dt=0.02,
+        cfg=SimpleNamespace(goal_env_fraction=0.5),
+        episode_length_buf=torch.tensor([10, 10], dtype=torch.long),
+    )
+    cmd = goal_reaching.GoalReachingCommand.__new__(goal_reaching.GoalReachingCommand)
+    cmd._env = env
+    cmd.robot = robot
+    cmd.cfg = goal_reaching.GoalReachingCommandCfg(cut_radius=0.2, success_radius=0.5, z_tolerance=0.1)
+    cmd.goal_pos_w = torch.tensor([[0.05, 0.0, 0.5], [0.05, 0.0, 1.5]])  # env 1: d_xy=0.05 < 0.2, |dz|=0.5 >= 0.1
+    cmd.min_qualifying_dist = torch.full((n,), float("inf"))
+    cmd.reached = torch.zeros(n, dtype=torch.bool)
+    cmd.cut_step = torch.full((n,), -1, dtype=torch.long)
+    cmd.best_dist_xy = torch.full((n,), float("inf"))
+    cmd.time_since_progress_s = torch.zeros(n)
+
+    # Step 10: horizontally inside cut_radius, but height wrong -> must NOT latch
+    cmd.update_progress()
+    assert cmd.cut_step[1].item() == -1
+    assert not cmd.reached[1].item()
+
+    # Step 25: robot reaches goal height (|dz|=0.05 < 0.1) -> latches cut_step = 25
+    env.episode_length_buf[:] = 25
+    robot_pos[1, 2] = 1.45
+    cmd.update_progress()
+    assert cmd.cut_step[1].item() == 25
+    assert cmd.reached[1].item()
+
+    # Step 30: cut_step stays latched at 25
+    env.episode_length_buf[:] = 30
+    cmd.update_progress()
+    assert cmd.cut_step[1].item() == 25
+
+
+def test_hindsight_labeler_no_goal_env_starvation():
+    """With num_slots=2100 for 2100 envs (1050 ref + 1050 goal), every goal env is recorded with zero starvation."""
+    num_envs = 2100
+    cfg = HindsightContactLabelerCfg(
+        body_names=["left_ankle_roll_link"],
+        min_gap_steps=0,
+        min_contact_steps=2,
+        horizon_s=0.1,
+        max_recorded_steps=8,
+        num_slots=2100,
+        dual_buffer=True,
+    )
+    labeler = HindsightContactLabeler(cfg, num_envs=num_envs, obs_size=2, step_dt=0.02, device="cpu")
+    env_ids = torch.arange(num_envs)
+    labeler.start_episodes(env_ids, torch.ones(num_envs, dtype=torch.bool))
+    assert labeler.num_recording == num_envs
+    assert labeler.stats["unrecorded_episodes"] == 0
+    # Every goal env [1050..2099] has a valid slot
+    assert bool((labeler.env_slot[1050:] >= 0).all())
+
+
+def test_eval_stage3_no_aliasing_and_fixed_quotas():
+    """eval_stage3.py covers all 12x10 (type, level) pairs without gcd(12,10) aliasing and uses fixed per-env quotas."""
+    import importlib.util
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+    script_path = os.path.join(repo_root, "scripts", "acp", "eval_stage3.py")
+    spec = importlib.util.spec_from_file_location("eval_stage3", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    num_envs = 240  # 120 ref + 120 goal
+    goal_mask = torch.arange(num_envs) >= 120
+    terrain_type = torch.zeros(num_envs, dtype=torch.long)
+    terrain_level = torch.zeros(num_envs, dtype=torch.long)
+
+    mod.assign_eval_terrains(terrain_type, terrain_level, goal_mask, num_types=12, num_levels=10, level=-1)
+    pairs = set(zip(terrain_type[goal_mask].tolist(), terrain_level[goal_mask].tolist()))
+    assert len(pairs) == 120, f"expected all 12x10=120 (type, level) pairs, got {len(pairs)}"
+
+    # Fixed quotas prevent fast-failure survivor bias
+    quotas = mod.compute_env_episode_quotas(goal_mask, num_episodes=200, episodes_per_env=None)
+    assert (quotas[goal_mask] == 2).all()
+    assert (quotas[~goal_mask] == 1).all()
+    explicit = mod.compute_env_episode_quotas(goal_mask, num_episodes=200, episodes_per_env=3)
+    assert (explicit == 3).all()
+
+    # disable_eval_randomization clears corruption and reset pose/yaw/joint noise
+    from instinctlab.tasks.shadowing.acp.config.g1.acp_finetune_cfg import G1ACPFinetuneEnvCfg
+
+    cfg = G1ACPFinetuneEnvCfg()
+    mod.disable_eval_randomization(cfg)
+    assert cfg.observations.policy.enable_corruption is False
+    assert cfg.observations.planner.enable_corruption is False
+    assert cfg.events.reset_robot.params["randomize_pose_range"] == {"x": (0.0, 0.0), "y": (0.0, 0.0), "z": (0.0, 0.0)}
+    assert cfg.events.reset_robot.params["randomize_joint_pos_range"] == (0.0, 0.0)
+    assert cfg.events.reset_goal.params["pos_z_range"] == (0.0, 0.0)
+    assert cfg.events.reset_goal.params["yaw_range"] == (0.0, 0.0)
+    assert cfg.events.reset_goal.params["joint_pos_range"] == (0.0, 0.0)

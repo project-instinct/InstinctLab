@@ -295,6 +295,51 @@ def test_linear_ramp():
         linear_ramp(0, 0, 0)
 
 
+def test_planner_gate_per_episode_and_resume_redraw():
+    """per_episode=True holds each env's gate across steps until reset, and redraws on 0 -> >0 resume jump."""
+    from instinctlab.tasks.shadowing.acp.planner_handoff import planner_gate
+
+    torch.manual_seed(42)
+    num_envs = 200
+    env = SimpleNamespace(
+        num_envs=num_envs,
+        device=torch.device("cpu"),
+        training_iteration=0,
+        episode_length_buf=torch.zeros(num_envs, dtype=torch.long),
+    )
+
+    # Initial get_observations() before set_training_iteration on resume: iter=0 -> eta=0 -> all zeros
+    g0 = planner_gate(env, start_iteration=200, ramp_iterations=1000, eta_max=1.0, per_episode=True)
+    assert g0.shape == (num_envs, 1)
+    assert float(g0.sum()) == 0.0
+
+    # Resume sets training_iteration=1200 (eta=1.0) while episode_length_buf is already > 0 (step 1)
+    env.training_iteration = 1200
+    env.episode_length_buf = torch.ones(num_envs, dtype=torch.long)
+    g_resumed = planner_gate(env, start_iteration=200, ramp_iterations=1000, eta_max=1.0, per_episode=True)
+    assert float(g_resumed.mean()) == 1.0, "resume transition 0 -> >0 must redraw instead of locking gate=0"
+
+    # Mid-episode stability at intermediate eta=0.5: only reset envs (episode_length_buf == 0) redraw
+    env2 = SimpleNamespace(
+        num_envs=num_envs,
+        device=torch.device("cpu"),
+        training_iteration=700,
+        episode_length_buf=torch.zeros(num_envs, dtype=torch.long),
+    )
+    g_start = planner_gate(env2, start_iteration=200, ramp_iterations=1000, eta_max=1.0, per_episode=True)
+    assert 0.35 < float(g_start.mean()) < 0.65
+    env2.episode_length_buf = torch.full((num_envs,), 5, dtype=torch.long)
+    g_mid = planner_gate(env2, start_iteration=200, ramp_iterations=1000, eta_max=1.0, per_episode=True)
+    assert torch.equal(g_mid, g_start)
+
+    # Advance iteration past ramp (eta=1.0) while only first 50 envs reset -> first 50 become 1.0, rest stay fixed
+    env2.training_iteration = 1500
+    env2.episode_length_buf[:50] = 0
+    g_partial = planner_gate(env2, start_iteration=200, ramp_iterations=1000, eta_max=1.0, per_episode=True)
+    assert float(g_partial[:50].mean()) == 1.0
+    assert torch.equal(g_partial[50:], g_start[50:])
+
+
 def test_pos_far_from_ref_vel_scale(monkeypatch):
     import instinctlab.motion_reference.utils as mr_utils
     from instinctlab.envs.mdp.terminations.motion_reference import pos_far_from_ref

@@ -109,6 +109,82 @@ class DirectionalStairsTerrainCfg(SubTerrainBaseCfg):
 # -- 4: Directional Slope + Roughness -----------------------------------------------------------
 
 
+def _ramp_mesh(
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+    z_bot: float,
+    z_start: float,
+    z_end: float,
+    nx: int,
+    ny: int,
+    rough: float,
+    rng: np.random.Generator,
+) -> trimesh.Trimesh:
+    """Watertight inclined ramp prism spanning ``[x0, x1] x [y0, y1]`` with outward normals and interior roughness."""
+    xs = np.linspace(x0, x1, nx + 1)
+    ys = np.linspace(y0, y1, ny + 1)
+    top_verts = np.zeros((nx + 1, ny + 1, 3), dtype=np.float64)
+    for ix, x in enumerate(xs):
+        frac = ix / nx
+        z_linear = z_start + frac * (z_end - z_start)
+        for iy, y in enumerate(ys):
+            if 0 < ix < nx and rough > 0.0:
+                z = max(z_start, z_linear + float(rng.uniform(-rough, rough)))
+            else:
+                z = z_linear
+            top_verts[ix, iy] = (x, y, z)
+
+    def top_idx(ix: int, iy: int) -> int:
+        return ix * (ny + 1) + iy
+
+    verts: list[np.ndarray] = [top_verts.reshape(-1, 3)]
+    faces: list[tuple[int, int, int]] = []
+
+    # Top inclined surface (+z outward normal)
+    for ix in range(nx):
+        for iy in range(ny):
+            v00 = top_idx(ix, iy)
+            v10 = top_idx(ix + 1, iy)
+            v11 = top_idx(ix + 1, iy + 1)
+            v01 = top_idx(ix, iy + 1)
+            faces.append((v00, v10, v11))
+            faces.append((v00, v11, v01))
+
+    # Perimeter loop in CCW order when viewed from +z
+    perim_top: list[int] = []
+    for ix in range(nx):
+        perim_top.append(top_idx(ix, 0))
+    for iy in range(ny):
+        perim_top.append(top_idx(nx, iy))
+    for ix in range(nx, 0, -1):
+        perim_top.append(top_idx(ix, ny))
+    for iy in range(ny, 0, -1):
+        perim_top.append(top_idx(0, iy))
+
+    top_flat = verts[0]
+    bot_offset = len(top_flat)
+    perim_bot_xyz = top_flat[perim_top].copy()
+    perim_bot_xyz[:, 2] = z_bot
+    bot_center = np.array([[0.5 * (x0 + x1), 0.5 * (y0 + y1), z_bot]], dtype=np.float64)
+    verts.extend([perim_bot_xyz, bot_center])
+    bot_center_idx = bot_offset + len(perim_top)
+
+    n_perim = len(perim_top)
+    for k in range(n_perim):
+        k_next = (k + 1) % n_perim
+        ta, tb = perim_top[k], perim_top[k_next]
+        ba, bb = bot_offset + k, bot_offset + k_next
+        # Side wall quad (outward normal)
+        faces.append((ta, ba, bb))
+        faces.append((ta, bb, tb))
+        # Bottom cap triangle (-z outward normal)
+        faces.append((bot_center_idx, bb, ba))
+
+    return trimesh.Trimesh(vertices=np.vstack(verts), faces=np.asarray(faces, dtype=np.int64), process=False)
+
+
 def directional_slope_terrain(
     difficulty: float, cfg: DirectionalSlopeTerrainCfg
 ) -> tuple[list[trimesh.Trimesh], np.ndarray]:
@@ -116,23 +192,19 @@ def directional_slope_terrain(
     cx, cy = lx / 2.0, ly / 2.0
     slope = _lerp(cfg.slope_range, difficulty)
     ramp_len = 3.2
-    total_h = ramp_len * np.tan(slope)
+    total_h = max(ramp_len * np.tan(slope), 1e-3)
     slab = 0.4
-    n_slices = 12
-    dx = ramp_len / n_slices
 
-    meshes: list[trimesh.Trimesh] = [_box(0.0, lx, 0.0, ly, -slab, 0.0)]
     x0 = cx - 1.5
+    x1 = x0 + ramp_len
     rng = np.random.default_rng(int(round(difficulty * 10000)) + 17)
     rough = _lerp(cfg.roughness_range, difficulty)
 
-    for i in range(n_slices):
-        sx0 = x0 + i * dx
-        sx1 = sx0 + dx
-        h = (i + 0.5) / n_slices * total_h + float(rng.uniform(-rough, rough))
-        if h > 1e-3:
-            meshes.append(_box(sx0, sx1, 0.0, ly, 0.0, h))
-    meshes.append(_box(x0 + ramp_len, lx, 0.0, ly, 0.0, max(total_h, 1e-3)))
+    meshes: list[trimesh.Trimesh] = [
+        _box(0.0, x0, 0.0, ly, -slab, 0.0),
+        _ramp_mesh(x0, x1, 0.0, ly, -slab, 0.0, total_h, nx=10, ny=8, rough=rough, rng=rng),
+        _box(x1, lx, 0.0, ly, -slab, total_h),
+    ]
 
     origin = np.array([cx - 2.2, cy, 0.0], dtype=np.float64)
     return meshes, origin

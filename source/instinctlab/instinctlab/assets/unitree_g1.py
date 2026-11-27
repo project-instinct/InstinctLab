@@ -618,6 +618,12 @@ G1_29DOF_TORSOBASE_POPSICLE_CFG.init_state.joint_pos = {
 G1_29DOF_TORSOBASE_POPSICLE_CFG.init_state.joint_vel = {".*": 0.0}
 G1_29DOF_TORSOBASE_POPSICLE_CFG.actuators = beyondmimic_g1_29dof_actuators
 
+G1_HOOKHAND_URDF_PATH = os.path.join(__file_dir__, "resources/unitree_g1/urdf/g1_29dof_torsobase_hookHand.urdf")
+
+G1_29DOF_TORSOBASE_HOOKHAND_CFG = G1_29DOF_TORSOBASE_POPSICLE_CFG.copy()
+G1_29DOF_TORSOBASE_HOOKHAND_CFG.spawn = G1_29DOF_TORSOBASE_POPSICLE_CFG.spawn.copy()
+G1_29DOF_TORSOBASE_HOOKHAND_CFG.spawn.asset_path = G1_HOOKHAND_URDF_PATH
+
 _G1_REFERENCE_SPAWN_CFG = G1_29DOF_TORSOBASE_POPSICLE_CFG.spawn.copy()
 _G1_REFERENCE_SPAWN_CFG.activate_contact_sensors = False
 _G1_REFERENCE_SPAWN_CFG.rigid_props = [PhysxRigidBodyCfg(disable_gravity=True)]

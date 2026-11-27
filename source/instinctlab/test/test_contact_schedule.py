@@ -34,3 +34,21 @@ def test_redraw_dropout_keeps_the_draw_until_the_target_moves():
     assert torch.equal(again[:, 1], dropped[:, 1])
     assert abs(again[:, 0].float().mean().item() - 0.25) < 0.02
     assert not torch.equal(again[:, 0], dropped[:, 0])
+
+
+def test_resample_command_resets_dropout_target_w():
+    """Resetting an env clears _dropout_target_w to NaN and _dropped to False so the next episode redraws."""
+    from instinctlab.tasks.shadowing.acp.contact_schedule import ContactScheduleCommand
+
+    cmd = ContactScheduleCommand.__new__(ContactScheduleCommand)
+    cmd._dropped = torch.tensor([[True, False], [True, True], [False, True]])
+    cmd._dropout_target_w = torch.ones(3, 2, 3)
+
+    cmd._resample_command(torch.tensor([0, 2]))
+
+    assert cmd._dropped[0].tolist() == [False, False]
+    assert cmd._dropped[1].tolist() == [True, True]
+    assert cmd._dropped[2].tolist() == [False, False]
+    assert torch.isnan(cmd._dropout_target_w[0]).all()
+    assert torch.isfinite(cmd._dropout_target_w[1]).all()
+    assert torch.isnan(cmd._dropout_target_w[2]).all()

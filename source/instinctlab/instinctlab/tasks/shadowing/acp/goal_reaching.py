@@ -282,8 +282,8 @@ class GoalReachingCommand(CommandTerm):
             qualifying, torch.minimum(self.min_qualifying_dist[ids], d_xy), self.min_qualifying_dist[ids]
         )
         self.reached[ids] |= qualifying & (d_xy < self.cfg.success_radius)
-        # first step within cut_radius: the hindsight labeler truncates the goal episode there
-        hit_cut = goal & (self.cut_step[ids] < 0) & (d_xy < self.cfg.cut_radius)
+        # first qualifying step within cut_radius: the hindsight labeler truncates the goal episode there
+        hit_cut = qualifying & (self.cut_step[ids] < 0) & (d_xy < self.cfg.cut_radius)
         self.cut_step[ids] = torch.where(hit_cut, self._env.episode_length_buf[ids], self.cut_step[ids])
         improved = goal & (d_xy < self.best_dist_xy[ids] - self.cfg.progress_min_delta_m)
         self.best_dist_xy[ids] = torch.where(improved, d_xy, self.best_dist_xy[ids])
@@ -478,18 +478,22 @@ def move2goal(
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     v_max: float = 2.0,
 ) -> torch.Tensor:
-    """``(1 - g_xy) g_v + g_xy g_z``: moving toward the goal (``v > 0.1``, speed at most the terrain's ``v_max``)
-    until within the success radius, then 1."""
+    """``(1 - g_xy) g_v + g_xy g_z``: moving horizontally toward the goal (``v > 0.1``, speed at most the terrain's
+    ``v_max``) until within the success radius, then moving vertically toward ``z_goal`` or within 0.2 m of it."""
     cmd: GoalReachingCommand = env.command_manager.get_term(command_name)
     robot: Articulation = env.scene[asset_cfg.name]
-    diff_xy = cmd.goal_pos_w[:, :2] - robot.data.root_pos_w.torch[:, :2]
+    root_pos = robot.data.root_pos_w.torch
+    root_vel = robot.data.root_lin_vel_w.torch
+    diff_xy = cmd.goal_pos_w[:, :2] - root_pos[:, :2]
     d_g = diff_xy.norm(dim=-1)
     dir_xy = diff_xy / d_g.clamp_min(1e-6).unsqueeze(-1)
-    vel_xy = robot.data.root_lin_vel_w.torch[:, :2]
+    vel_xy = root_vel[:, :2]
     v_toward = (vel_xy * dir_xy).sum(dim=-1)
     g_xy = (d_g < cmd.cfg.success_radius).float()
     g_v = ((v_toward > 0.1) & (vel_xy.norm(dim=-1) <= cmd.speed_limit(v_max))).float()
-    g_z = 1.0
+    dz = cmd.goal_pos_w[:, 2] - root_pos[:, 2]
+    v_z = root_vel[:, 2]
+    g_z = ((v_z * torch.sign(dz) > 0.1) | (dz.abs() < 0.2)).float()
     return (1.0 - g_xy) * g_v + g_xy * g_z
 
 

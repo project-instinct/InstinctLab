@@ -26,13 +26,13 @@ from isaaclab.visualizers import VisualizerCfg, WindowCfg
 
 import instinctlab.envs.mdp as instinct_mdp
 import instinctlab.tasks.shadowing.perceptive.perceptive_env_cfg as perceptive_cfg
+from instinctlab.assets.unitree_g1 import G1_29DOF_TORSOBASE_HOOKHAND_CFG
 from instinctlab.managers import MultiRewardCfg
 from instinctlab.motion_reference import ContactMotionReferenceData
 from instinctlab.motion_reference.motion_files.terrain_contact_motion_cfg import TerrainContactMotionCfg
 from instinctlab.motion_reference.utils import motion_interpolate_bilinear
 from instinctlab.tasks.shadowing.acp import contact_schedule
 from instinctlab.tasks.shadowing.perceptive.config.g1.perceptive_shadowing_cfg import (
-    G1_CFG,
     G1PerceptiveShadowingEnvCfg,
     motion_reference_cfg,
 )
@@ -44,7 +44,7 @@ from instinctlab.utils.urdf import urdf_importer_link_prim_path
 MOTION_FOLDER = os.path.expanduser("~/Datasets/ACP-TerrainContacts_G1")
 # PHP clips only (196 of 206; the 10 Deep-Wholebody-Parkour clips and their 6 terrains left out, user decision of
 # 2026-11-13). The full set is "metadata.yaml" in the same folder.
-METADATA_YAML = os.path.join(MOTION_FOLDER, "metadata_php.yaml")
+METADATA_YAML = os.environ.get("ACP_METADATA_YAML", os.path.join(MOTION_FOLDER, "metadata_php.yaml"))
 TERRAIN_SIZE = (14.0, 12.0)  # must match the size used by scripts/acp/php_to_instinct.py
 CONTACT_BODIES = [
     "left_ankle_roll_link",
@@ -265,8 +265,9 @@ def _acp_play_visualizer_cfgs():
 class G1ACPTrackerEnvCfg(G1PerceptiveShadowingEnvCfg):
     scene: ACPSceneCfg = ACPSceneCfg(
         num_envs=4096,
-        robot=G1_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot"),
+        robot=G1_29DOF_TORSOBASE_HOOKHAND_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot"),
         motion_reference=motion_reference_cfg.replace(
+            robot_model_path=G1_29DOF_TORSOBASE_HOOKHAND_CFG.spawn.asset_path,
             data_class_type=ContactMotionReferenceData,
             contact_body_names=CONTACT_BODIES,
             motion_buffers={"TerrainMotion": ACPTerrainContactMotionCfg()},
@@ -297,9 +298,10 @@ class G1ACPTrackerEnvCfg(G1PerceptiveShadowingEnvCfg):
             )
         super().__post_init__()
         self.episode_length_s = 20.0
-        self.scene.tracker_height_scanner.prim_path = urdf_importer_link_prim_path(
-            G1_CFG.spawn.asset_path, "torso_link"
-        )
+        hookhand_urdf = G1_29DOF_TORSOBASE_HOOKHAND_CFG.spawn.asset_path
+        self.scene.tracker_height_scanner.prim_path = urdf_importer_link_prim_path(hookhand_urdf, "torso_link")
+        self.scene.height_scanner.prim_path = urdf_importer_link_prim_path(hookhand_urdf, "torso_link")
+        self.scene.camera.prim_path = urdf_importer_link_prim_path(hookhand_urdf, "torso_link")
         # One terrain per row: curriculum mode gives row r the difficulty (r + U) / num_rows, which
         # motion_matched_terrain maps to terrain r when num_rows equals the number of terrains.
         generator = self.scene.terrain.terrain_generator

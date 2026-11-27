@@ -8,7 +8,7 @@ checkpoint loads):
   17 x 11 points of ``height_scanner`` as (x, y) and height in the body-yaw frame (heights N(0, 0.03^2)); 1029
   features;
 - observation group ``contact_source`` (N, 1): 1 = the algorithm feeds the planner's targets instead of the
-  reference's, drawn per env and step with probability eta_obs of the training iteration (paper Eq. S1);
+  reference's, drawn per episode with probability eta_obs of the training iteration (paper Eq. S1);
 - reward ``track_planned_contact`` (weight 1.5 eta_rew) and the reference-contact rewards scaled by 1 - eta_rew;
 - hindsight labels (``contact_labeler``) of the episodes that start in the first 10 % of a clip and reach 90 %: the
   terrain contact point of each contact (contact sensor with up to 8 contact points per body), debounced, at most
@@ -72,7 +72,11 @@ class ACPPlannerObservationsCfg(ACPObservationsCfg):
     class ContactSourceObsCfg(ObsGroupCfg):
         planner_gate = ObsTermCfg(
             func=planner_handoff.planner_gate,
-            params={"start_iteration": ETA_OBS_START, "ramp_iterations": ETA_RAMP_ITERATIONS},
+            params={
+                "start_iteration": ETA_OBS_START,
+                "ramp_iterations": ETA_RAMP_ITERATIONS,
+                "per_episode": True,
+            },
         )
 
         def __post_init__(self):

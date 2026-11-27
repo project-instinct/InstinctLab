@@ -73,13 +73,27 @@ def _procedural_sub_terrains() -> dict:
     1.0 m high platforms for whole-body climbing.
     """
     prop = 1.0 / (2 + NUM_PROCEDURAL_TYPES)
+    # Note: isaaclab.terrains.utils.find_flat_patches adds origin to (x_range, y_range, z_range).
+    # Directional tiles place origin at x_local = -2.2 m after tile centering, so adding +2.2 to x_range
+    # targets the intended tile coordinates on the far landing / box top; z_range excludes pit floors (z <= -0.5).
     far_landing = {
         "target": FlatPatchSamplingCfg(
             num_patches=12,
             patch_radius=[0.10, 0.20],
             max_height_diff=0.05,
-            x_range=(1.8, 4.2),
+            x_range=(4.0, 6.4),
             y_range=(-1.8, 1.8),
+            z_range=(-0.4, 2.5),
+        ),
+    }
+    far_landing_down = {
+        "target": FlatPatchSamplingCfg(
+            num_patches=12,
+            patch_radius=[0.10, 0.20],
+            max_height_diff=0.05,
+            x_range=(4.0, 6.4),
+            y_range=(-1.8, 1.8),
+            z_range=(-2.5, 0.2),
         ),
     }
     walled_landing = {
@@ -87,8 +101,9 @@ def _procedural_sub_terrains() -> dict:
             num_patches=12,
             patch_radius=[0.10, 0.20],
             max_height_diff=0.05,
-            x_range=(1.8, 4.2),
+            x_range=(4.0, 6.4),
             y_range=(-0.6, 0.6),
+            z_range=(-0.4, 2.5),
         ),
     }
     box_landing = {
@@ -96,8 +111,19 @@ def _procedural_sub_terrains() -> dict:
             num_patches=12,
             patch_radius=[0.10, 0.20],
             max_height_diff=0.05,
-            x_range=(0.4, 3.0),
+            x_range=(2.6, 5.2),
             y_range=(-1.8, 1.8),
+            z_range=(-0.4, 2.0),
+        ),
+    }
+    box_descent_landing = {
+        "target": FlatPatchSamplingCfg(
+            num_patches=12,
+            patch_radius=[0.10, 0.20],
+            max_height_diff=0.05,
+            x_range=(2.6, 5.2),
+            y_range=(-1.8, 1.8),
+            z_range=(-1.5, 0.2),
         ),
     }
     dataset_landing = {
@@ -107,6 +133,7 @@ def _procedural_sub_terrains() -> dict:
             max_height_diff=0.05,
             x_range=(0.5, 4.5),
             y_range=(-3.5, 3.5),
+            z_range=(-2.0, 2.5),
         ),
     }
     sub_terrains = {
@@ -144,7 +171,7 @@ def _procedural_sub_terrains() -> dict:
             step_width=0.35,
             num_steps=7,
             descending=True,
-            flat_patch_sampling=far_landing,
+            flat_patch_sampling=far_landing_down,
         ),
         "walled_stairs": procedural_terrains.DirectionalStairsTerrainCfg(
             proportion=prop,
@@ -177,7 +204,7 @@ def _procedural_sub_terrains() -> dict:
             terrain_name="box_descent",
             height_range=(0.15, 1.00),
             mode="descent",
-            flat_patch_sampling=box_landing,
+            flat_patch_sampling=box_descent_landing,
         ),
         "box_up_down": procedural_terrains.HighPlatformTerrainCfg(
             proportion=prop,
@@ -484,8 +511,10 @@ class G1ACPFinetuneEnvCfg(G1ACPPlannerEnvCfg):
         )
 
         # Reference and goal labels into two replays (both with episode quality and ids)
+        self.scene.contact_forces.max_contact_data_count_per_prim = 8
         self.contact_labeler.dual_buffer = True
-        self.contact_labeler.num_slots = 1024
+        # >= num_envs (2100): every ref (phase 0) and goal env is eligible in stage 3, avoiding slot starvation
+        self.contact_labeler.num_slots = 2100
 
         self.run_name = "g1ACPFinetune"
 

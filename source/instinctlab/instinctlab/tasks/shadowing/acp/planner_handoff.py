@@ -90,10 +90,34 @@ def scan_points_height_b(
     return _scan_points_b(env, sensor_cfg, asset_cfg, miss_height)[..., 2]
 
 
-def planner_gate(env: ManagerBasedRLEnv, start_iteration: int, ramp_iterations: int, eta_max: float = 1.0):
-    """``(N, 1)`` 1.0 with probability ``eta_obs`` of the current training iteration, drawn per env and step."""
+def planner_gate(
+    env: ManagerBasedRLEnv,
+    start_iteration: int,
+    ramp_iterations: int,
+    eta_max: float = 1.0,
+    per_episode: bool = False,
+):
+    """``(N, 1)`` 1.0 with probability ``eta_obs`` of the current training iteration.
+
+    When ``per_episode`` is True, each env draws once at episode start (``episode_length_buf == 0``) and keeps its
+    gate for the whole episode. If ``env.training_iteration`` transitions from 0 to > 0 (e.g. when resuming a
+    checkpoint whose ``set_training_iteration`` runs after the initial ``get_observations()``), all envs re-draw
+    immediately so the first resumed episode is not locked to ``gate = 0``.
+    """
     eta = linear_ramp(env.training_iteration, start_iteration, ramp_iterations, eta_max)
-    return (torch.rand(env.num_envs, 1, device=env.device) < eta).float()
+    draw = (torch.rand(env.num_envs, 1, device=env.device) < eta).float()
+    if not per_episode:
+        return draw
+    gate = getattr(env, "_planner_gate", None)
+    last_iter = getattr(env, "_planner_gate_iter", None)
+    iter_now = int(env.training_iteration)
+    if gate is None or gate.shape != draw.shape or gate.device != draw.device or (last_iter == 0 and iter_now > 0):
+        env._planner_gate = draw
+    else:
+        redraw = (env.episode_length_buf == 0).unsqueeze(-1)
+        env._planner_gate = torch.where(redraw, draw, gate)
+    env._planner_gate_iter = iter_now
+    return env._planner_gate.clone()
 
 
 """
