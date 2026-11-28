@@ -42,7 +42,6 @@ parser.add_argument(
         "box_descent",
         "box_up_down",
         "gaps",
-        "double_stones",
         "beam_pallets",
         "slope_rough",
     ],

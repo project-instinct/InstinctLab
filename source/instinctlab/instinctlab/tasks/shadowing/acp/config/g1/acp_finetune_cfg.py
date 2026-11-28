@@ -53,7 +53,7 @@ from .acp_tracker_cfg import (
     _acp_play_visualizer_cfgs,
 )
 
-NUM_PROCEDURAL_TYPES = 12
+NUM_PROCEDURAL_TYPES = 11
 NUM_TERRAIN_LEVELS = 10
 FOOT_BODIES = ["left_ankle_roll_link", "right_ankle_roll_link"]
 UPPER_BODIES = ["torso_link"]
@@ -225,13 +225,6 @@ def _procedural_sub_terrains() -> dict:
             gap_width_range=(0.15, 0.70),
             gap_depth=1.0,
             flat_patch_sampling=box_landing,
-        ),
-        "double_stones": procedural_terrains.DoubleStonesTerrainCfg(
-            proportion=prop,
-            terrain_name="double_stones",
-            stone_gap_range=(0.12, 0.42),
-            stone_size_range=(0.35, 0.55),
-            flat_patch_sampling=far_landing,
         ),
         "beam_pallets": procedural_terrains.BeamAndPalletsTerrainCfg(
             proportion=prop,

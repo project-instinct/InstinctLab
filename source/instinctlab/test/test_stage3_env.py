@@ -383,7 +383,7 @@ def test_l2_procedural_terrains_directional_1m_high_platform_and_surface_height(
     from instinctlab.tasks.shadowing.acp.config.g1.acp_finetune_cfg import _procedural_sub_terrains
 
     subs = _procedural_sub_terrains()
-    assert len(subs) == 12
+    assert len(subs) == 11
     assert "dataset_steps" in subs and "dataset_climbs" in subs
     for name, cfg in subs.items():
         cfg.size = (14.0, 12.0)
@@ -577,7 +577,7 @@ def test_config_parity_inheritance_and_runner_cfgs(tmp_path, monkeypatch):
         "quality_aging_rate": 0.01,
     }
     assert goal_kw == {
-        "num_partitions": 120,
+        "num_partitions": 110,
         "partition_capacity": 500,
         "eviction": "episodic_quality",
         "quality_aging_rate": 0.01,
@@ -635,7 +635,7 @@ def test_blocker1_goal_replay_num_partitions_with_nondefault_num_rows(tmp_path, 
     monkeypatch.setattr(acp_finetune_cfg, "METADATA_YAML", missing_path)
     assert acp_tracker_cfg._num_terrains(missing_path) == 10
     assert instinct_rl_ppo_cfg._num_motions(missing_path) == 10
-    assert instinct_rl_ppo_cfg.G1ACPFinetunePPORunnerCfg().algorithm.planner_goal_replay_kwargs["num_partitions"] == 120
+    assert instinct_rl_ppo_cfg.G1ACPFinetunePPORunnerCfg().algorithm.planner_goal_replay_kwargs["num_partitions"] == 110
 
 
 def test_rollout_utils_planner_step():
