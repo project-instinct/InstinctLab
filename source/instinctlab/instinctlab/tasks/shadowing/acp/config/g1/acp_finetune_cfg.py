@@ -59,8 +59,12 @@ FOOT_BODIES = ["left_ankle_roll_link", "right_ankle_roll_link"]
 UPPER_BODIES = ["torso_link"]
 """Bodies whose terrain contact ends a goal episode (the torso-rooted G1's base; its head is part of the torso link).
 The pelvis is a contact body of the planner (sitting on an obstacle) and does not end it."""
+# Isolate terrain cache per (MASTER_PORT, LOCAL_RANK) so concurrent DDP ranks and parallel containers
+# sharing ~/.cache/instinctlab never race on non-atomic mesh/origin cache writes.
 TERRAIN_CACHE_DIR = os.path.join(
-    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "instinctlab", "acp_finetune_terrain"
+    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
+    "instinctlab",
+    f"acp_finetune_terrain_p{os.environ.get('MASTER_PORT', '0')}_r{os.environ.get('LOCAL_RANK', '0')}",
 )
 
 
