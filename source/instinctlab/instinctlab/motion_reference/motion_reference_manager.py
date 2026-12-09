@@ -104,30 +104,34 @@ class MotionReferenceManagerBase(SensorBase):
         """The reference state of all the articulations in the scene at current time step.
         (Acquired passively)
         """
-        outdated_mask = torch.logical_or(
-            (self._reference_frame_timestamp - self._timestamp_torch).abs() > 1e-6,
-            self._reference_frame_timestamp < 1e-6,
-        )
-        if outdated_mask.any():
-            env_ids_to_update = self._ALL_INDICES[outdated_mask]
-            for name, buffer in self._motion_buffers.items():
-                env_ids_assignment = self._motion_buffer_assignment[name]
-                assert env_ids_assignment.step is None, "Only support continuous env_ids assignment for now."
-                env_ids_this_buffer_mask = torch.logical_and(
-                    env_ids_to_update >= env_ids_assignment.start, env_ids_to_update < env_ids_assignment.stop
-                )
-                env_ids_this_buffer = env_ids_to_update[env_ids_this_buffer_mask]
-                buffer.fill_motion_data(
-                    env_ids_this_buffer,
-                    self._timestamp_torch[env_ids_this_buffer].unsqueeze(-1),  # (N, 1)
-                    self.env_origins,
-                    self._reference_frame,
-                )
-                # symmetric augment init reference state if needed
-                if self._symmetric_augmentation_conditions_met:
-                    env_ids_to_augment = env_ids_this_buffer[self._env_symmetric_augmentation_mask[env_ids_this_buffer]]
-                    self._symmetric_augment_reference_data(self._reference_frame, env_ids_to_augment)
-            self._reference_frame_timestamp[outdated_mask] = self._timestamp_torch[outdated_mask]
+        if self._reference_frame_dirty:
+            outdated_mask = torch.logical_or(
+                (self._reference_frame_timestamp - self._timestamp_torch).abs() > 1e-6,
+                self._reference_frame_timestamp < 1e-6,
+            )
+            if outdated_mask.any():
+                env_ids_to_update = self._ALL_INDICES[outdated_mask]
+                for name, buffer in self._motion_buffers.items():
+                    env_ids_assignment = self._motion_buffer_assignment[name]
+                    assert env_ids_assignment.step is None, "Only support continuous env_ids assignment for now."
+                    env_ids_this_buffer_mask = torch.logical_and(
+                        env_ids_to_update >= env_ids_assignment.start, env_ids_to_update < env_ids_assignment.stop
+                    )
+                    env_ids_this_buffer = env_ids_to_update[env_ids_this_buffer_mask]
+                    buffer.fill_motion_data(
+                        env_ids_this_buffer,
+                        self._timestamp_torch[env_ids_this_buffer].unsqueeze(-1),  # (N, 1)
+                        self.env_origins,
+                        self._reference_frame,
+                    )
+                    # symmetric augment init reference state if needed
+                    if self._symmetric_augmentation_conditions_met:
+                        env_ids_to_augment = env_ids_this_buffer[
+                            self._env_symmetric_augmentation_mask[env_ids_this_buffer]
+                        ]
+                        self._symmetric_augment_reference_data(self._reference_frame, env_ids_to_augment)
+                self._reference_frame_timestamp[outdated_mask] = self._timestamp_torch[outdated_mask]
+            self._reference_frame_dirty = False
         return self._reference_frame
 
     @property
@@ -136,10 +140,12 @@ class MotionReferenceManagerBase(SensorBase):
         we compute a reference base position matching robot's x-y position but no z position.
         Shape: (num_envs, 3)
         """
-        if ((self._reference_relative_base_pos.timestamp - self._timestamp_torch).abs() > 1e-6).any():
-            self._reference_relative_base_pos.data = self.get_root_transforms()[:, :3].clone()
-            self._reference_relative_base_pos.data[:, 2] = self.reference_frame.base_pos_w[:, 0, 2]
-            self._reference_relative_base_pos.timestamp = self._timestamp_torch.clone()
+        if self._reference_relative_base_pos_dirty:
+            if ((self._reference_relative_base_pos.timestamp - self._timestamp_torch).abs() > 1e-6).any():
+                self._reference_relative_base_pos.data = self.get_root_transforms()[:, :3].clone()
+                self._reference_relative_base_pos.data[:, 2] = self.reference_frame.base_pos_w[:, 0, 2]
+                self._reference_relative_base_pos.timestamp = self._timestamp_torch.clone()
+            self._reference_relative_base_pos_dirty = False
         return self._reference_relative_base_pos.data
 
     @property
@@ -149,15 +155,17 @@ class MotionReferenceManagerBase(SensorBase):
         Any world-frame rotation in the motion reference left-multiply by this quat will get the robot's relative frame position.
         Shape: (num_envs, 4)
         """
-        if ((self._reference_relative_delta_quat.timestamp - self._timestamp_torch).abs() > 1e-6).any():
-            _view_quat = self.get_root_transforms()[:, 3:7]
-            self._reference_relative_delta_quat.data = math_utils.yaw_quat(
-                math_utils.quat_mul(
-                    _view_quat,
-                    math_utils.quat_inv(self.reference_frame.base_quat_w[:, 0]),
+        if self._reference_relative_delta_quat_dirty:
+            if ((self._reference_relative_delta_quat.timestamp - self._timestamp_torch).abs() > 1e-6).any():
+                _view_quat = self.get_root_transforms()[:, 3:7]
+                self._reference_relative_delta_quat.data = math_utils.yaw_quat(
+                    math_utils.quat_mul(
+                        _view_quat,
+                        math_utils.quat_inv(self.reference_frame.base_quat_w[:, 0]),
+                    )
                 )
-            )
-            self._reference_relative_delta_quat.timestamp = self._timestamp_torch.clone()
+                self._reference_relative_delta_quat.timestamp = self._timestamp_torch.clone()
+            self._reference_relative_delta_quat_dirty = False
         return self._reference_relative_delta_quat.data
 
     @property
@@ -166,27 +174,29 @@ class MotionReferenceManagerBase(SensorBase):
         joint_pos / roll-pitch remains the same, the links' position in the world frame.
         Shape: (num_envs, num_links, 3)
         """
-        if ((self._reference_link_pos_relative_w.timestamp - self._timestamp_torch).abs() > 1e-6).any():
-            delta_quat = self.reference_relative_delta_quat.unsqueeze(1).expand(
-                -1,
-                self.num_link_of_interests,
-                -1,
-            )
-            base_pos = self.reference_relative_base_pos.unsqueeze(1).expand(
-                -1,
-                self.num_link_of_interests,
-                -1,
-            )
-            self._reference_link_pos_relative_w.data = base_pos + math_utils.quat_apply(
-                delta_quat,
-                self.reference_frame.link_pos_w[:, 0]
-                - self.reference_frame.base_pos_w.expand(
+        if self._reference_link_pos_relative_w_dirty:
+            if ((self._reference_link_pos_relative_w.timestamp - self._timestamp_torch).abs() > 1e-6).any():
+                delta_quat = self.reference_relative_delta_quat.unsqueeze(1).expand(
                     -1,
                     self.num_link_of_interests,
                     -1,
-                ),
-            )
-            self._reference_link_pos_relative_w.timestamp = self._timestamp_torch.clone()
+                )
+                base_pos = self.reference_relative_base_pos.unsqueeze(1).expand(
+                    -1,
+                    self.num_link_of_interests,
+                    -1,
+                )
+                self._reference_link_pos_relative_w.data = base_pos + math_utils.quat_apply(
+                    delta_quat,
+                    self.reference_frame.link_pos_w[:, 0]
+                    - self.reference_frame.base_pos_w.expand(
+                        -1,
+                        self.num_link_of_interests,
+                        -1,
+                    ),
+                )
+                self._reference_link_pos_relative_w.timestamp = self._timestamp_torch.clone()
+            self._reference_link_pos_relative_w_dirty = False
         return self._reference_link_pos_relative_w.data
 
     @property
@@ -196,16 +206,18 @@ class MotionReferenceManagerBase(SensorBase):
         (x, y, z, w) format.
         Shape: (num_envs, num_links, 4)
         """
-        if ((self._reference_link_quat_relative_w.timestamp - self._timestamp_torch).abs() > 1e-6).any():
-            self._reference_link_quat_relative_w.data = math_utils.quat_mul(
-                self.reference_relative_delta_quat.unsqueeze(1).expand(
-                    -1,
-                    self.num_link_of_interests,
-                    -1,
-                ),
-                self.reference_frame.link_quat_w[:, 0],
-            )
-            self._reference_link_quat_relative_w.timestamp = self._timestamp_torch.clone()
+        if self._reference_link_quat_relative_w_dirty:
+            if ((self._reference_link_quat_relative_w.timestamp - self._timestamp_torch).abs() > 1e-6).any():
+                self._reference_link_quat_relative_w.data = math_utils.quat_mul(
+                    self.reference_relative_delta_quat.unsqueeze(1).expand(
+                        -1,
+                        self.num_link_of_interests,
+                        -1,
+                    ),
+                    self.reference_frame.link_quat_w[:, 0],
+                )
+                self._reference_link_quat_relative_w.timestamp = self._timestamp_torch.clone()
+            self._reference_link_quat_relative_w_dirty = False
         return self._reference_link_quat_relative_w.data
 
     @property
@@ -281,19 +293,21 @@ class MotionReferenceManagerBase(SensorBase):
         # e.g. The 0-th frame is the frame at `_timestamp_last_update + frame_interval_s`
         # When `_timestamp - _timestamp_last_update` == frame_interval_s,
         # the aiming frame should still be 0.
-        if ((self._aiming_frame_idx.timestamp - self._timestamp_torch).abs() > 1e-6).any():
-            time_passed_from_update = self.time_passed_from_update  # (N,)
-            time_to_target_frame = self.data.time_to_target_frame  # (N, num_frames)
-            aiming_frame_idx = torch.sum(
-                torch.logical_and(
-                    time_passed_from_update.unsqueeze(-1) > time_to_target_frame,
-                    time_to_target_frame > 0.0,
-                ),
-                dim=-1,
-            )  # (N,)
-            aiming_frame_idx[aiming_frame_idx >= self.num_frames] = -1
-            self._aiming_frame_idx.data = aiming_frame_idx
-            self._aiming_frame_idx.timestamp = self._timestamp_torch.clone()
+        if self._aiming_frame_idx_dirty:
+            if ((self._aiming_frame_idx.timestamp - self._timestamp_torch).abs() > 1e-6).any():
+                time_passed_from_update = self.time_passed_from_update  # (N,)
+                time_to_target_frame = self.data.time_to_target_frame  # (N, num_frames)
+                aiming_frame_idx = torch.sum(
+                    torch.logical_and(
+                        time_passed_from_update.unsqueeze(-1) > time_to_target_frame,
+                        time_to_target_frame > 0.0,
+                    ),
+                    dim=-1,
+                )  # (N,)
+                aiming_frame_idx[aiming_frame_idx >= self.num_frames] = -1
+                self._aiming_frame_idx.data = aiming_frame_idx
+                self._aiming_frame_idx.timestamp = self._timestamp_torch.clone()
+            self._aiming_frame_idx_dirty = False
         return self._aiming_frame_idx.data
 
     @property
@@ -366,6 +380,23 @@ class MotionReferenceManagerBase(SensorBase):
         # computed right after a reset reading zeros. Flag the rows outdated so the next ``data`` read
         # refills them.
         self._is_outdated_torch[env_ids] = True
+        self._data_dirty = True
+        self._mark_derived_buffers_dirty()
+
+    def update(self, dt: float, force_recompute: bool = False):
+        """Advance the sampling clock and mark derived reference caches dirty when time advances."""
+        super().update(dt, force_recompute=force_recompute)
+        if self._is_initialized and (dt > 0.0 or force_recompute):
+            self._mark_derived_buffers_dirty()
+
+    def _mark_derived_buffers_dirty(self) -> None:
+        """Mark all timestamp-cached derived reference properties dirty so clean reads skip GPU syncs."""
+        self._reference_frame_dirty = True
+        self._reference_relative_base_pos_dirty = True
+        self._reference_relative_delta_quat_dirty = True
+        self._reference_link_pos_relative_w_dirty = True
+        self._reference_link_quat_relative_w_dirty = True
+        self._aiming_frame_idx_dirty = True
 
     def _resolve_env_ids(self, env_ids: torch.Tensor | slice | None) -> torch.Tensor:
         """Resolve an environment selector to a 1-D index tensor on the manager device."""
@@ -565,12 +596,16 @@ class MotionReferenceManagerBase(SensorBase):
         (used by the visualization/benchmark path); the time-based outdated mask
         already drives the update here.
         """
+        if not force_recompute and not self._data_dirty:
+            return
         env_ids = self._ALL_INDICES[self._is_outdated_torch]
         if env_ids.numel() == 0:
+            self._data_dirty = False
             return
         self._update_buffers_impl(self._is_outdated)
         self._timestamp_last_update_torch[env_ids] = self._timestamp_torch[env_ids]
         self._is_outdated_torch[env_ids] = False
+        self._data_dirty = False
 
     def _update_buffers_impl(self, env_mask: wp.array):
         """Update the motion reference buffers for environments selected by a Warp mask."""
@@ -689,6 +724,7 @@ class MotionReferenceManagerBase(SensorBase):
         self._reference_relative_delta_quat = TimestampedBuffer()
         self._reference_link_pos_relative_w = TimestampedBuffer()
         self._reference_link_quat_relative_w = TimestampedBuffer()
+        self._mark_derived_buffers_dirty()
 
     def _create_articulation_view(self, prim_path: str):
         """Create the active backend's articulation view."""
