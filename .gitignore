@@ -30,9 +30,13 @@ docker/artifacts/
 *.tmp
 logs
 outputs
+assets_cache/
 
 # Isaac-Sim packman
 _isaac_sim*
 _repo
 _build
 .lastformat
+
+# Agent specific files
+agents/computation

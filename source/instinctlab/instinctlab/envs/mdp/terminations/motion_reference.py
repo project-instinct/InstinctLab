@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from isaaclab.assets import Articulation
     from isaaclab.envs import ManagerBasedRLEnv
 
-    from instinctlab.motion_reference import MotionReferenceManager
+    from instinctlab.motion_reference.motion_reference_manager import MotionReferenceManagerBase
 
 
 def pos_far_from_ref(
@@ -23,14 +23,16 @@ def pos_far_from_ref(
     check_at_keyframe_threshold: float = 0.01,
     print_reason: bool = False,
     height_only: bool = False,
+    vel_scale: float = 0.0,
 ) -> torch.Tensor:
     """Check if the position is far from the reference position.
 
     Args:
         env: The environment object.
-        distance_threshold: The distance threshold.
-        check_at_keyframe: only check when the time is close to the keyframe.
+        distance_threshold: The base distance threshold.
+        check_at_keyframe_threshold: only check when the time is close to the keyframe.
         height_only: only check the height (z-axis) difference.
+        vel_scale: If positive, relaxes the threshold by ``vel_scale * ||v_ref||`` (m / (m/s) = s).
 
     Returns:
         True if the position is far from the reference position, False otherwise.
@@ -53,9 +55,15 @@ def pos_far_from_ref(
         multiply_by_frame_interval=False,
     )
 
-    return_ = distance > distance_threshold
+    threshold: float | torch.Tensor = distance_threshold
+    if vel_scale > 0.0:
+        motion_reference: MotionReferenceManagerBase = env.scene[reference_cfg.name]
+        ref_vel = motion_reference.data.base_lin_vel_w[motion_reference.ALL_INDICES, motion_reference.aiming_frame_idx]
+        threshold = distance_threshold + vel_scale * ref_vel.norm(dim=-1)
+
+    return_ = distance > threshold
     if print_reason and return_.any():
-        motion_reference: MotionReferenceManager = env.scene[reference_cfg.name]
+        motion_reference: MotionReferenceManagerBase = env.scene[reference_cfg.name]
         env_ids = torch.where(return_)[0]
         motion_identifiers = motion_reference.get_current_motion_identifiers(env_ids=env_ids)
         print(f"pos_far_from_ref: {return_.sum()} at {motion_identifiers}")
@@ -145,7 +153,7 @@ def link_pos_far_from_ref(
 
     return_ = distance > distance_threshold
     if print_reason and return_.any():
-        motion_reference: MotionReferenceManager = env.scene[reference_cfg.name]
+        motion_reference: MotionReferenceManagerBase = env.scene[reference_cfg.name]
         env_ids = torch.where(return_)[0]
         motion_identifiers = motion_reference.get_current_motion_identifiers(env_ids=env_ids)
         print(f"link_pos_far_from_ref: {return_.sum()} at {motion_identifiers}")
@@ -171,10 +179,10 @@ def rot_far_from_ref(
         True if the rotation is far from the reference rotation, False otherwise.
     """
     robot: Articulation = env.scene[asset_cfg.name]
-    motion_reference: MotionReferenceManager = env.scene[reference_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[reference_cfg.name]
 
     # get the current rotation
-    rot = robot.data.root_state_w[:, 3:7]  # shape: [N, 4]
+    rot = robot.data.root_state_w.torch[:, 3:7]  # shape: [N, 4]
     ref_rot = motion_reference.data.base_quat_w  # shape: [N, n_frames, 4]
     ref_rot = ref_rot[motion_reference.ALL_INDICES, motion_reference.aiming_frame_idx]
 
@@ -205,15 +213,18 @@ def projected_gravity_far_from_ref(
     """Check if the projected gravity is far from the reference projected gravity."""
 
     robot: Articulation = env.scene[asset_cfg.name]
-    motion_reference: MotionReferenceManager = env.scene[reference_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[reference_cfg.name]
 
-    # get the current rotation
-    rot = robot.data.root_state_w[:, 3:7]  # shape: [N, 4]
+    # get the reference rotation
     ref_rot = motion_reference.data.base_quat_w  # shape: [N, n_frames, 4]
     ref_rot = ref_rot[motion_reference.ALL_INDICES, motion_reference.aiming_frame_idx]
 
-    pg = math_utils.quat_apply_inverse(rot, robot.data.GRAVITY_VEC_W)
-    ref_pg = math_utils.quat_apply_inverse(ref_rot, robot.data.GRAVITY_VEC_W)
+    # ``GRAVITY_VEC_W`` carries physical gravity (m/s^2) on Newton and a unit
+    # direction on PhysX. Normalize it before projecting the reference so both
+    # backends use the same direction-only comparison.
+    gravity_dir_w = math_utils.normalize(robot.data.GRAVITY_VEC_W.torch, eps=1e-6)
+    pg = robot.data.projected_gravity_b.torch
+    ref_pg = math_utils.quat_apply_inverse(ref_rot, gravity_dir_w)
 
     if z_only:
         diff = (pg[:, 2] - ref_pg[:, 2]).abs()

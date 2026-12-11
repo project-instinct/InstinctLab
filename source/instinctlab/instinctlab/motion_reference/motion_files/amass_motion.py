@@ -4,7 +4,6 @@ import inspect
 import os
 import pickle as pkl
 import yaml
-from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import isaaclab.utils.math as math_utils
@@ -20,7 +19,6 @@ if TYPE_CHECKING:
 import numpy as np
 import torch
 import torch.multiprocessing as mp
-from typing import Sequence
 
 import pytorch_kinematics as pk
 import warp as wp
@@ -95,6 +93,7 @@ def sample_start_times(
         ],
         device=buffer_device,
     )
+    wp.synchronize_device(buffer_device)
 
     return temp_starts
 
@@ -156,6 +155,92 @@ class AmassMotion(MotionBuffer):
             - self._motion_buffer_start_time_s
         ).to(self.output_device)
 
+    def motion_cursor(self, env_ids: torch.Tensor, timestamp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Where each environment currently is in the motion library.
+
+        A cursor is the clip an environment is playing and the time inside that clip. Together with the
+        environment's origin it is everything needed to look the reference up again later, after the
+        environment has moved on or been reset onto another clip.
+
+        Args:
+            env_ids: ``(N,)`` environments assigned to this buffer.
+            timestamp: ``(N,)`` time since each environment's reference started, in seconds (the
+                manager's ``reference_time_s``).
+
+        Returns:
+            ``(motion_ids, clip_time_s)``, each ``(N,)``, on the output device.
+        """
+        assigned_ids = self.env_ids_to_assigned_ids(env_ids).to(self.buffer_device)
+        motion_ids = self._assigned_env_motion_selection[assigned_ids]
+        clip_time_s = self._motion_buffer_start_time_s[assigned_ids] + timestamp.to(self.buffer_device)
+        return motion_ids.to(self.output_device), clip_time_s.to(self.output_device)
+
+    def gather_frames(
+        self,
+        motion_ids: torch.Tensor,
+        clip_time_s: torch.Tensor,
+        origins: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Reference frames for arbitrary ``(clip, time)`` cursors, independent of environment state.
+
+        :meth:`fill_motion_data` reads through each environment's *current* assignment, so it can only
+        answer "what is this environment tracking now". A model-based learner seeds rollouts from
+        replayed states recorded at other times and on other clips, and needs the reference those
+        states were actually tracking. This indexes the motion library directly by cursor, using the
+        same frame selection, validity and origin offset as :meth:`fill_motion_data`.
+
+        Args:
+            motion_ids: ``(B,)`` motion indices, as returned by :meth:`motion_cursor`.
+            clip_time_s: ``(B, F)`` times inside each clip.
+            origins: ``(B, 3)`` world offset of each sample's environment.
+
+        Returns:
+            ``{field: (B, F, ...)}`` for the world-frame base and link fields, joint position and
+            velocity, and ``validity`` (False once a time is past the end of its clip).
+        """
+        seqs = self._all_motion_sequences
+        motion_ids = motion_ids.to(self.buffer_device).long()
+        clip_time_s = clip_time_s.to(self.buffer_device)
+        batch, num_frames = clip_time_s.shape
+
+        frames = torch.round(clip_time_s * seqs.framerate[motion_ids].unsqueeze(-1))  # (B, F)
+        lengths = seqs.buffer_length[motion_ids].unsqueeze(-1)  # (B, 1)
+        validity = frames < lengths
+        frames = torch.where(validity, frames, lengths - 1).long()
+
+        flat_motion = motion_ids.unsqueeze(-1).expand(batch, num_frames).reshape(-1)
+        flat_frame = frames.reshape(-1)
+
+        def take(field: str) -> torch.Tensor:
+            data = getattr(seqs, field)[flat_motion, flat_frame]
+            return data.reshape(batch, num_frames, *data.shape[1:]).to(self.output_device)
+
+        out = {
+            field: take(field)
+            for field in (
+                "base_pos_w",
+                "base_quat_w",
+                "link_pos_w",
+                "link_quat_w",
+                "link_lin_vel_w",
+                "link_ang_vel_w",
+                "joint_pos",
+                "joint_vel",
+            )
+        }
+        offset = origins.to(self.output_device)
+        out["base_pos_w"] = out["base_pos_w"] + offset.unsqueeze(1)
+        out["link_pos_w"] = out["link_pos_w"] + offset.unsqueeze(1).unsqueeze(1)
+        out["validity"] = validity.to(self.output_device)
+        # AMASS provides all joints/links, so all masks are valid (as in ``fill_motion_data``)
+        joint_mask = torch.ones_like(out["joint_pos"], dtype=torch.bool)
+        frame_mask = torch.ones_like(out["validity"])
+        out["joint_pos_mask"] = joint_mask
+        out["joint_vel_mask"] = joint_mask
+        out["base_pos_plane_mask"] = frame_mask
+        out["base_pos_height_mask"] = frame_mask
+        return out
+
     """
     Operations.
     """
@@ -179,20 +264,20 @@ class AmassMotion(MotionBuffer):
 
         return return_
 
-    def reset(self, env_ids: Sequence[int] | torch.Tensor, symmetric_augmentation_mask_buffer: torch.Tensor) -> None:
+    def reset(self, env_ids: torch.Tensor, symmetric_augmentation_mask_buffer: torch.Tensor) -> None:
         self._sample_assigned_env_starting_stub(env_ids)
         # sample symmetric augmentation mask. In AMASS, all motions are able to be augmented.
         symmetric_augmentation_mask_buffer[env_ids] = torch.randint(
             0,
             2,
-            (len(env_ids),),
+            (env_ids.numel(),),
             device=self.output_device,
             dtype=torch.bool,
         )
 
     def fill_init_reference_state(
         self,
-        env_ids: Sequence[int] | torch.Tensor,
+        env_ids: torch.Tensor,
         env_origins: torch.Tensor,
         state_buffer: MotionReferenceState,
     ) -> None:
@@ -203,6 +288,8 @@ class AmassMotion(MotionBuffer):
             self._motion_buffer_start_time_s[assigned_ids]
             * self._all_motion_sequences.framerate[self._assigned_env_motion_selection[assigned_ids]]
         ).to(torch.long)
+        max_frames = self._all_motion_sequences.buffer_length[self._assigned_env_motion_selection[assigned_ids]] - 1
+        frame_selection = torch.clamp(frame_selection, torch.zeros_like(max_frames), max_frames)
 
         base_pos_w = self._all_motion_sequences.base_pos_w[
             self._assigned_env_motion_selection[assigned_ids], frame_selection
@@ -248,7 +335,7 @@ class AmassMotion(MotionBuffer):
 
     def fill_motion_data(
         self,
-        env_ids: Sequence[int] | torch.Tensor,
+        env_ids: torch.Tensor,
         sample_timestamp: torch.Tensor,
         env_origins: torch.Tensor,
         data_buffer: MotionReferenceData,
@@ -259,7 +346,7 @@ class AmassMotion(MotionBuffer):
         frame_selections = torch.round(
             (self._motion_buffer_start_time_s[assigned_ids].unsqueeze(-1) + sample_timestamp.to(self.buffer_device))
             * self._all_motion_sequences.framerate[self._assigned_env_motion_selection[assigned_ids]].unsqueeze(-1)
-        )  # shape [len(env_ids), num_frames]
+        )  # shape [num_env_ids, num_frames]
 
         # check if the sample_frame_idx is out of range
         data_buffer.validity[env_ids] = (
@@ -282,7 +369,7 @@ class AmassMotion(MotionBuffer):
         # flattened indexing to get the data from all motion sequences
         assigned_ids_across_frame = assigned_ids.unsqueeze(-1).repeat(
             1, frame_selections.shape[1]
-        )  # shape [len(env_ids), num_frames]
+        )  # shape [num_env_ids, num_frames]
         assigned_ids_across_frame_ = assigned_ids_across_frame.flatten()
         frame_selections_ = frame_selections.flatten()
 
@@ -292,7 +379,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.joint_pos.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.joint_pos.shape[1:])
             .to(self.output_device)
         )
         data_buffer.joint_vel[env_ids] = (
@@ -300,7 +387,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.joint_vel.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.joint_vel.shape[1:])
             .to(self.output_device)
         )
         # link_pos_b and link_quat_b
@@ -309,7 +396,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_pos_b.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_pos_b.shape[1:])
             .to(self.output_device)
         )
         data_buffer.link_quat_b[env_ids] = (
@@ -317,7 +404,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_quat_b.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_quat_b.shape[1:])
             .to(self.output_device)
         )
         data_buffer.link_pos_w[env_ids] = (
@@ -325,7 +412,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_pos_w.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_pos_w.shape[1:])
             .to(self.output_device)
         )
         data_buffer.link_quat_w[env_ids] = (
@@ -333,7 +420,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_quat_w.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_quat_w.shape[1:])
             .to(self.output_device)
         )
         # link_lin_vel_b and link_ang_vel_b
@@ -342,7 +429,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_lin_vel_b.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_lin_vel_b.shape[1:])
             .to(self.output_device)
         )
         data_buffer.link_ang_vel_b[env_ids] = (
@@ -350,7 +437,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_ang_vel_b.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_ang_vel_b.shape[1:])
             .to(self.output_device)
         )
         # link_lin_vel_w and link_ang_vel_w
@@ -359,7 +446,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_lin_vel_w.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_lin_vel_w.shape[1:])
             .to(self.output_device)
         )
         data_buffer.link_ang_vel_w[env_ids] = (
@@ -367,7 +454,7 @@ class AmassMotion(MotionBuffer):
                 self._assigned_env_motion_selection[assigned_ids_across_frame_],
                 frame_selections_,
             ]
-            .reshape(len(env_ids), *data_buffer.link_ang_vel_w.shape[1:])
+            .reshape(env_ids.numel(), *data_buffer.link_ang_vel_w.shape[1:])
             .to(self.output_device)
         )
 
@@ -375,19 +462,19 @@ class AmassMotion(MotionBuffer):
         base_pos_w = self._all_motion_sequences.base_pos_w[
             self._assigned_env_motion_selection[assigned_ids_across_frame_],
             frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 3)
+        ].reshape(env_ids.numel(), frame_selections.shape[1], 3)
         base_lin_vel_w = self._all_motion_sequences.base_lin_vel_w[
             self._assigned_env_motion_selection[assigned_ids_across_frame_],
             frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 3)
+        ].reshape(env_ids.numel(), frame_selections.shape[1], 3)
         base_quat_w = self._all_motion_sequences.base_quat_w[
             self._assigned_env_motion_selection[assigned_ids_across_frame_],
             frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 4)
+        ].reshape(env_ids.numel(), frame_selections.shape[1], 4)
         base_ang_vel_w = self._all_motion_sequences.base_ang_vel_w[
             self._assigned_env_motion_selection[assigned_ids_across_frame_],
             frame_selections_,
-        ].reshape(len(env_ids), frame_selections.shape[1], 3)
+        ].reshape(env_ids.numel(), frame_selections.shape[1], 3)
         data_buffer.base_pos_w[env_ids] = base_pos_w.to(self.output_device)
         data_buffer.base_lin_vel_w[env_ids] = base_lin_vel_w.to(self.output_device)
         data_buffer.base_quat_w[env_ids] = base_quat_w.to(self.output_device)
@@ -411,7 +498,7 @@ class AmassMotion(MotionBuffer):
         data_buffer.link_pos_mask[env_ids] = True
         data_buffer.link_rot_mask[env_ids] = True
 
-    def get_current_motion_identifiers(self, env_ids: Sequence[int] | torch.Tensor | None = None) -> list[str]:
+    def get_current_motion_identifiers(self, env_ids: torch.Tensor | None = None) -> list[str]:
         """Get the identifiers of the motion files for each env.
         Args:
             env_ids: The env IDs to get the motion identifiers for.
@@ -433,7 +520,7 @@ class AmassMotion(MotionBuffer):
 
     def update_motion_weights(
         self,
-        env_ids: Sequence[int] | torch.Tensor | None = None,
+        env_ids: torch.Tensor | None = None,
         weight_ratio: float | torch.Tensor = 1.0,
     ) -> None:
         """Update the motion weights for sampling.
@@ -477,9 +564,12 @@ class AmassMotion(MotionBuffer):
 
     def _init_motion_bin_weights(self) -> None:
         print("Initializing motion bin weights motion_start_from_middle_range is disabled.")
-        num_motion_bins = torch.floor(
-            (self._all_motion_sequences.buffer_length / self._all_motion_sequences.framerate).to(self.buffer_device)
-            / self.cfg.motion_bin_length_s
+        num_motion_bins = torch.clamp(
+            torch.floor(
+                (self._all_motion_sequences.buffer_length / self._all_motion_sequences.framerate).to(self.buffer_device)
+                / self.cfg.motion_bin_length_s
+            ),
+            min=1,
         ).to(torch.long)
         self._motion_bin_weights = ConcatBatchTensor(
             batch_sizes=num_motion_bins,  # type: ignore
@@ -497,30 +587,32 @@ class AmassMotion(MotionBuffer):
 
     def _refresh_motion_file_list(self):
         """Refresh the motion files list and motion weights from the file system."""
+        # Expand here, not in __post_init__: CLI/Hydra overrides do not re-run __post_init__.
+        dataset_path = os.path.expanduser(self.cfg.path)
         # search through all the files in the directory and record the files ending with "_poses.npz"
         if self.cfg.filtered_motion_selection_filepath is not None:
             if self.cfg.subset_selection is not None:
                 print("Warning: subset_selection is ignored when filtered_motion_files is provided.")
-            with open(self.cfg.filtered_motion_selection_filepath) as f:
+            with open(os.path.expanduser(self.cfg.filtered_motion_selection_filepath)) as f:
                 yaml_data = yaml.safe_load(f)
             all_motion_files = yaml_data["selected_files"]
             for i, motion_file in enumerate(all_motion_files):
-                all_motion_files[i] = os.path.join(self.cfg.path, motion_file)
+                all_motion_files[i] = os.path.join(dataset_path, motion_file)
         elif self.cfg.subset_selection is not None:
             all_motion_files = []
             for subset, subjects in self.cfg.subset_selection.items():
                 if subjects is None:
                     # all subjects in the subset
-                    subjects = os.listdir(os.path.join(self.cfg.path, subset))
+                    subjects = os.listdir(os.path.join(dataset_path, subset))
                 for subject in subjects:
-                    for root, _, files in os.walk(os.path.join(self.cfg.path, subset, subject)):
+                    for root, _, files in os.walk(os.path.join(dataset_path, subset, subject)):
                         for file in files:
                             for endings in self.cfg.supported_file_endings:
                                 if file.endswith(endings):
                                     all_motion_files.append(os.path.join(root, file))
         else:
             all_motion_files = []
-            for root, _, files in os.walk(self.cfg.path, followlinks=True):
+            for root, _, files in os.walk(dataset_path, followlinks=True):
                 for file in files:
                     for endings in self.cfg.supported_file_endings:
                         if file.endswith(endings):
@@ -576,7 +668,10 @@ class AmassMotion(MotionBuffer):
         )
         joint_pos = torch.as_tensor(raw_data["joint_pos"], device=self.buffer_device, dtype=torch.float)
         root_trans = torch.as_tensor(raw_data["base_pos_w"], device=self.buffer_device, dtype=torch.float)
-        root_quat = torch.as_tensor(raw_data["base_quat_w"], device=self.buffer_device, dtype=torch.float)
+        # Retargeted NPZ files are a stable on-disk WXYZ boundary. Isaac Lab 3 and all
+        # InstinctLab runtime buffers use XYZW.
+        root_quat_wxyz = torch.as_tensor(raw_data["base_quat_w"], device=self.buffer_device, dtype=torch.float)
+        root_quat = math_utils.convert_quat(root_quat_wxyz, to="xyzw")
 
         # qpos_isaac = qpos[retargetted_joints_to_output_joints_ids]
         retargetted_joints_to_output_joints_ids = [joint_names.index(j_name) for j_name in self.isaac_joint_names]
@@ -610,7 +705,7 @@ class AmassMotion(MotionBuffer):
         # Translation: cm to meters
         root_trans = torch.as_tensor(raw_values[:, 1:4] * 0.01, dtype=torch.float, device=self.buffer_device)
 
-        # Rotation: Euler XYZ degrees to Quaternion (w, x, y, z)
+        # Rotation: Euler XYZ degrees to quaternion (x, y, z, w).
         euler_xyz = torch.as_tensor(np.deg2rad(raw_values[:, 4:7]), dtype=torch.float, device=self.buffer_device)
         root_quat = math_utils.quat_from_euler_xyz(euler_xyz[:, 0], euler_xyz[:, 1], euler_xyz[:, 2])
 
@@ -779,7 +874,7 @@ class AmassMotion(MotionBuffer):
         # self._all_motion_sequences = MotionSequence.make_empty(
         #     len(all_motion_sequences),
         #     max_buffer_length,
-        #     num_joints=self.articulation_view.max_dofs,
+        #     num_joints=self.articulation_access.max_dofs,
         #     num_links=self.num_link_to_ref,
         #     device=self.buffer_device,
         # )
@@ -791,7 +886,7 @@ class AmassMotion(MotionBuffer):
         )
         self._all_motion_sequences = MotionSequence.make_emtpy_concat_batch(
             buffer_lengths=[int(motion.buffer_length) for motion in all_motion_sequences],
-            num_joints=self.articulation_view.max_dofs,
+            num_joints=self.articulation_access.max_dofs,
             num_links=self.num_link_to_ref,
             device=self.buffer_device,
         )
@@ -805,7 +900,7 @@ class AmassMotion(MotionBuffer):
     Internal helper functions (for sampling motion files).
     """
 
-    def _sample_assigned_env_starting_stub(self, env_ids: Sequence[int] | torch.Tensor | None = None) -> None:
+    def _sample_assigned_env_starting_stub(self, env_ids: torch.Tensor | None = None) -> None:
         """Sample motion file id and start time for the assigned envs.
         By stub, it means the necessary information to sample the motion data for the assigned envs.
         """
@@ -836,7 +931,7 @@ class AmassMotion(MotionBuffer):
                 f"Unsupported env starting stub sampling method: {self.cfg.env_starting_stub_sampling_strategy}"
             )
 
-    def _sample_assigned_env_motion_selection(self, assigned_ids: Sequence[int] | torch.Tensor) -> None:
+    def _sample_assigned_env_motion_selection(self, assigned_ids: torch.Tensor) -> None:
         """Resample the motion selection for the buffer, build the motion selection if not built.
         This samples the env_motion_selection independent from the start time.
         """
@@ -848,7 +943,7 @@ class AmassMotion(MotionBuffer):
             replacement=True,
         ).to(self.buffer_device)
 
-    def _sample_env_motion_start_time(self, assigned_ids: Sequence[int] | torch.Tensor) -> None:
+    def _sample_env_motion_start_time(self, assigned_ids: torch.Tensor) -> None:
         """Sample the start time for the assigned envs. (at reset)
         This samples the start time for the assigned envs, which is independent from the motion selection.
         """
@@ -884,7 +979,7 @@ class AmassMotion(MotionBuffer):
                 motion_ids, self._motion_bin_weights, self.buffer_device, self.cfg.motion_bin_length_s
             )
 
-    def _sample_as_concat_motion_bins(self, assigned_ids: Sequence[int] | torch.Tensor) -> None:
+    def _sample_as_concat_motion_bins(self, assigned_ids: torch.Tensor) -> None:
         """Sample the motion file id and start time for the assigned envs as if all motions are concatenated into a single motion."""
         flattened_bin_ids = torch.multinomial(
             self._motion_bin_weights._concatenated_tensor,
@@ -903,6 +998,6 @@ class AmassMotion(MotionBuffer):
     Internal helper functions (Others).
     """
 
-    def _get_motion_based_origin(self, env_origins: torch.Tensor, env_ids: Sequence[int] | torch.Tensor):
+    def _get_motion_based_origin(self, env_origins: torch.Tensor, env_ids: torch.Tensor):
         """Update the base position with origin, or use the env_origins from caller directly."""
         return env_origins[env_ids]

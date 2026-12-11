@@ -1,31 +1,41 @@
 import numpy as np
 import os
 
+from isaaclab_visualizers.kit import KitBackendCfg
+
 import isaaclab.envs.mdp as mdp
-from isaaclab.envs import ViewerCfg
 from isaaclab.managers import SceneEntityCfg
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
+from isaaclab.visualizers import VisualizerCfg, WindowCfg
 
 import instinctlab.envs.mdp as instinct_mdp
 import instinctlab.tasks.shadowing.mdp as shadowing_mdp
 import instinctlab.tasks.shadowing.perceptive.perceptive_env_cfg as perceptual_cfg
 from instinctlab.assets.unitree_g1 import (
     G1_29DOF_LINKS,
+    G1_29DOF_POLICY_JOINT_ORDER_V1,
     G1_29DOF_TORSOBASE_POPSICLE_CFG,
+    G1_REFERENCE_CFG,
     beyondmimic_action_scale,
     beyondmimic_g1_29dof_actuators,
     beyondmimic_g1_29dof_delayed_actuators,
 )
-from instinctlab.monitors import ActuatorMonitorTerm, MonitorTermCfg, ShadowingBasePosMonitorTerm
+from instinctlab.monitors import MonitorTermCfg
 from instinctlab.motion_reference import MotionReferenceManagerCfg
 from instinctlab.motion_reference.motion_files.amass_motion_cfg import AmassMotionCfg as AmassMotionCfgBase
 from instinctlab.motion_reference.motion_files.terrain_motion_cfg import TerrainMotionCfg as TerrainMotionCfgBase
 from instinctlab.motion_reference.utils import motion_interpolate_bilinear
 from instinctlab.sensors import get_link_prim_targets
+from instinctlab.tasks.utils.backends import backend_preset, backend_viewers
+from instinctlab.tasks.utils.newton import InstinctNewtonBackendCfg, InstinctNewtonVisualizerCfg
+from instinctlab.utils.config import set_cfg_joint_order
+from instinctlab.utils.urdf import urdf_importer_link_prim_path
 
 G1_CFG = G1_29DOF_TORSOBASE_POPSICLE_CFG
 
-MOTION_FOLDER = "{AbsolutePathOfYourDataDirectory}"
+# Download the Deep Whole-body Parkour dataset from:
+# https://drive.google.com/drive/folders/1dpSYHVhP1kFdBK5ixh_f_3g0vcbyC08f?usp=drive_link
+MOTION_FOLDER = "~/Datasets/Deep-Wholebody-Parkour_Dataset"
 
 
 @configclass
@@ -59,9 +69,9 @@ class AMASSMotionCfg(AmassMotionCfgBase):
 
 
 motion_reference_cfg = MotionReferenceManagerCfg(
-    prim_path="{ENV_REGEX_NS}/Robot/torso_link",
+    prim_path="{ENV_REGEX_NS}/Robot",
     robot_model_path=G1_CFG.spawn.asset_path,
-    reference_prim_path="/World/envs/env_.*/RobotReference/torso_link",
+    reference_prim_path="/World/envs/env_[^/]+/RobotReference",
     link_of_interests=[
         "pelvis",
         "torso_link",
@@ -81,6 +91,7 @@ motion_reference_cfg = MotionReferenceManagerCfg(
     symmetric_augmentation_link_mapping=None,
     symmetric_augmentation_joint_mapping=None,
     symmetric_augmentation_joint_reverse_buf=None,
+    symmetric_augmentation_joint_names=list(G1_29DOF_POLICY_JOINT_ORDER_V1),
     frame_interval_s=0.1,
     update_period=0.02,
     num_frames=10,
@@ -107,8 +118,27 @@ class G1PerceptiveShadowingEnvCfg(perceptual_cfg.PerceptiveShadowingEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        self.events.reset_robot.params["position_offset"] = backend_preset([0.0, 0.0, 0.0], newton=[0.0, 0.0, 0.05])
+        joint_order = list(G1_29DOF_POLICY_JOINT_ORDER_V1)
+        set_cfg_joint_order(self.actions.joint_pos, joint_order)
+        self.observations.policy.joint_pos.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.policy.joint_vel.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.critic.joint_pos.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.critic.joint_vel.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        set_cfg_joint_order(self.commands.joint_pos_ref_command.asset_cfg, joint_order)
+        set_cfg_joint_order(self.commands.joint_vel_ref_command.asset_cfg, joint_order)
 
-        self.scene.camera.mesh_prim_paths.extend(get_link_prim_targets(G1_29DOF_LINKS))
+        self.scene.height_scanner.prim_path = urdf_importer_link_prim_path(G1_CFG.spawn.asset_path, "torso_link")
+        self.scene.camera.prim_path = urdf_importer_link_prim_path(G1_CFG.spawn.asset_path, "torso_link")
+        self.scene.camera.mesh_prim_paths.extend(get_link_prim_targets(G1_29DOF_LINKS, G1_CFG.spawn.asset_path))
 
         self.scene.robot.actuators = beyondmimic_g1_29dof_actuators
         # self.scene.robot.spawn.rigid_props.max_depenetration_velocity = 0.3
@@ -154,19 +184,24 @@ class G1PerceptiveShadowingEnvCfg_PLAY(G1PerceptiveShadowingEnvCfg):
         num_envs=1,
         env_spacing=2.5,
         robot=G1_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot"),
-        robot_reference=G1_CFG.replace(prim_path="{ENV_REGEX_NS}/RobotReference"),
+        robot_reference=G1_REFERENCE_CFG.replace(prim_path="{ENV_REGEX_NS}/RobotReference"),
         motion_reference=motion_reference_cfg.replace(debug_vis=True),
-    )
-
-    viewer: ViewerCfg = ViewerCfg(
-        eye=[1.5, 0.0, 1.5],
-        lookat=[0.0, 0.0, 0.0],
-        origin_type="asset_root",
-        asset_name="robot",
     )
 
     def __post_init__(self):
         super().__post_init__()
+
+        self.sim.visualizer_cfgs = backend_viewers(
+            VisualizerCfg(
+                backend=KitBackendCfg(origin_type="asset", origin_track_path="robot"),
+                eye=(1.5, 0.0, 1.5),
+                lookat=(0.0, 0.0, 0.0),
+                window=WindowCfg(size=(1280, 720)),
+            ),
+            newton=InstinctNewtonVisualizerCfg(
+                backend=InstinctNewtonBackendCfg(show_contacts=True, show_visual=True, follow_body=True),
+            ),
+        )
 
         # deactivate adaptive sampling and start from the 0.0s of the motion
         self.curriculum.beyond_adaptive_sampling = None
@@ -175,9 +210,6 @@ class G1PerceptiveShadowingEnvCfg_PLAY(G1PerceptiveShadowingEnvCfg):
         self.scene.motion_reference.motion_buffers[MOTION_NAME].motion_start_from_middle_range = [0.0, 0.0]
         self.scene.motion_reference.motion_buffers[MOTION_NAME].motion_bin_length_s = None
         self.scene.motion_reference.motion_buffers[MOTION_NAME].env_starting_stub_sampling_strategy = "independent"
-        # self.scene.motion_reference.motion_buffers[MOTION_NAME].path = (
-        #     "/localhdd/Datasets/NoKov-Marslab-Motions-instinctnpz/20251116_50cm_kneeClimbStep1/20251106_diveroll4_roadRamp_noWall"
-        # )
         self.scene.motion_reference.motion_buffers[MOTION_NAME].metadata_yaml = os.path.join(
             self.scene.motion_reference.motion_buffers[MOTION_NAME].path, "metadata.yaml"
         )
@@ -213,7 +245,6 @@ class G1PerceptiveShadowingEnvCfg_PLAY(G1PerceptiveShadowingEnvCfg):
         # put the reference in scene and move the robot elsewhere and visualize the reference
         # self.events.reset_robot.params["position_offset"] = [0.0, 1.0, 2.0]
         # self.scene.motion_reference.visualizing_robot_offset = (0.0, 0.0, 0.0)
-        # self.viewer.asset_name = "robot_reference"
 
         # remove some randomizations
         self.events.add_joint_default_pos = None
@@ -236,32 +267,32 @@ class G1PerceptiveShadowingEnvCfg_PLAY(G1PerceptiveShadowingEnvCfg):
 
         # add some additional monitor terms
         self.monitors.shadowing_position_stats = MonitorTermCfg(
-            func=ShadowingBasePosMonitorTerm,
+            func="instinctlab.monitors.monitors:ShadowingBasePosMonitorTerm",
             params=dict(
                 robot_cfg=SceneEntityCfg("robot"),
                 motion_reference_cfg=SceneEntityCfg("motion_reference"),
             ),
         )
         self.monitors.right_ankle_pitch_actuator = MonitorTermCfg(
-            func=ActuatorMonitorTerm,
+            func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
             params=dict(
                 asset_cfg=SceneEntityCfg("robot", joint_names="right_ankle_pitch.*"),
             ),
         )
         self.monitors.left_ankle_pitch_actuator = MonitorTermCfg(
-            func=ActuatorMonitorTerm,
+            func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
             params=dict(
                 asset_cfg=SceneEntityCfg("robot", joint_names="left_ankle_pitch.*"),
             ),
         )
         self.monitors.right_knee_actuator = MonitorTermCfg(
-            func=ActuatorMonitorTerm,
+            func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
             params=dict(
                 asset_cfg=SceneEntityCfg("robot", joint_names="right_knee.*"),
             ),
         )
         self.monitors.left_knee_actuator = MonitorTermCfg(
-            func=ActuatorMonitorTerm,
+            func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
             params=dict(
                 asset_cfg=SceneEntityCfg("robot", joint_names="left_knee.*"),
             ),

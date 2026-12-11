@@ -1,8 +1,8 @@
 # Project Instinct
 
-[![IsaacSim](https://img.shields.io/badge/IsaacSim-5.1.0-silver.svg)](https://docs.omniverse.nvidia.com/isaacsim/latest/overview.html)
-[![Isaac Lab](https://img.shields.io/badge/IsaacLab-2.3.2-silver)](https://isaac-sim.github.io/IsaacLab)
-[![Python](https://img.shields.io/badge/python-3.11-blue.svg)](https://docs.python.org/3/whatsnew/3.11.html)
+[![IsaacSim](https://img.shields.io/badge/IsaacSim-6.2.0-silver.svg)](https://docs.omniverse.nvidia.com/isaacsim/latest/overview.html)
+[![Isaac Lab](https://img.shields.io/badge/IsaacLab-main-silver)](https://isaac-sim.github.io/IsaacLab)
+[![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://docs.python.org/3/whatsnew/3.12.html)
 [![Linux platform](https://img.shields.io/badge/platform-linux--64-orange.svg)](https://releases.ubuntu.com/20.04/)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit&logoColor=white)](https://pre-commit.com/)
 [![License](https://img.shields.io/badge/license-CC%20BY--NC%204.0-blue.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
@@ -33,36 +33,134 @@ See [CONTRIBUTORS.md](CONTRIBUTORS.md) for a list of acknowledged contributors.
 
 ## Installation
 
-- Install Isaac Lab by following the [installation guide](https://isaac-sim.github.io/IsaacLab/main/source/setup/installation/index.html) and **Switch to 5.1.0 version**. We recommend using the conda installation as it simplifies calling Python scripts from the terminal. The IsaacLab commit we are using is `f73c331738` on origin/main (post-v2.3.2).
+### Pinned runtime dependencies
 
-- Install Instinct-RL by following the [installation guide](https://github.com/project-instinct/instinct_rl/blob/main/README.md).
-    TL; DR;
+This branch runs on Isaac Lab `main` inside Docker. The validated revisions are:
+
+| Dependency | Version or revision |
+|---|---|
+| Python | `3.12` |
+| Isaac Sim | `6.2.0-rc.14` (from the Isaac Lab base image) |
+| Isaac Lab | `main` at `b03345bbf2c9a54eb03f9bd823ae19c0ca3a014e` (package `41.0.2`) |
+| Instinct-RL | `f476f7b402430ea21601c4fb9e3493d4daf60123` (package `1.0.3`, branch `feat/instinct-track`) |
+| PyTorch | `2.11.0+cu130` (needs NVIDIA driver 580 or newer) |
+| Warp | `1.17.0` |
+| Newton | `1.8.0.dev0` |
+| NumPy | `2.5.1` |
+| Gymnasium | `1.3.0` |
+
+Use the full source SHAs rather than the floating branch heads when reproducing an experiment.
+
+The base image `isaac-lab-base:8c9b995cb` was built from Isaac Lab `8c9b995cb`. The container mounts the
+Isaac Lab clone's `source` over the image's install, so the clone's revision above is the one that runs.
+
+The conda environment for Isaac Lab EA `release/3.0.0` (Isaac Sim 6.0.1) does not run this branch.
+
+### Docker workflow
+
+Place the three repositories side by side, with `logs` as a relative symlink into `~/Data/instinctlab_logs`:
+
+```text
+~/workspace/instinctlab_ws/
+├── isaaclab/        # Isaac Lab, branch main at the SHA above
+├── instinct_rl/     # Instinct-RL at the SHA above
+└── instinctlab/     # this repository
+    └── logs -> ../../../Data/instinctlab_logs
+```
+
+1. Build the Isaac Lab base image from the Isaac Lab clone and tag it with its SHA:
+
     ```bash
-    git clone https://github.com/project-instinct/instinct_rl.git
-    python -m pip install -e instinct_rl
+    cd ~/workspace/instinctlab_ws/isaaclab
+    ./docker/container.py build base
+    docker tag isaac-lab-base:latest isaac-lab-base:$(git rev-parse --short=9 HEAD)
     ```
 
-- Clone this repository separately from the Isaac Lab installation (i.e. outside the `IsaacLab` directory):
+2. Set `ISAACLAB_BASE_IMAGE` in `docker/.env.base` to that tag, then build the InstinctLab image (`instinctlab:3main`):
 
     ```bash
-    # Option 1: HTTPS
-    git clone https://github.com/project-instinct/instinctlab.git
-
-    # Option 2: SSH
-    git clone git@github.com:project-instinct/instinctlab.git
+    cd ~/workspace/instinctlab_ws/instinctlab/docker
+    docker compose --env-file .env.base build instinctlab
     ```
 
-- Using a python interpreter that has Isaac Lab installed, install the library
+3. Run commands in a throwaway container. The three clones are bind-mounted at their host paths, together with
+   `~/Data` and `~/Datasets` (read-only); caches live in named volumes.
 
     ```bash
-    python -m pip install -e source/instinctlab
+    docker compose --env-file .env.base run --rm --no-deps instinctlab -c \
+        "isaaclab -p scripts/instinct_rl/train.py --task Instinct-Shadowing-WholeBody-Plane-G1-v0 --viz none"
     ```
 
-- To run with `instinct-rl`, you can use the following command after installing [instinct-rl](https://github.com/project-instinct/instinct_rl):
+    Use `isaaclab -p` for anything that starts the simulator; plain `python` is enough for `pytest` and `--help`.
 
-    ```bash
-    python scripts/instinct_rl/train.py --task=Instinct-Shadowing-WholeBody-Plane-G1-Play-v0 --headless
-    ```
+- `instinct_rl` and `instinctlab` are installed with `uv pip install -e` into the base image's `/opt/isaaclab-venv`.
+  Never run an exact `uv sync` in the container: it removes these editable installs.
+- URDF robots convert to USD once per asset cache (`~/.cache/instinctlab`, a named volume). The conversion runs in a
+  separate plain-Python process with the image's standalone importer (`isaacsim-asset-isolated`, Isaac Lab's
+  `importers` extra), so it never needs Kit, whichever backend or launcher (`isaaclab -p` or `python`) runs the task.
+- Source edits need no rebuild. Rebuild both images when Isaac Lab's `pyproject.toml`/`uv.lock`, or either `docker/`
+  directory, changes.
+
+### Datasets
+
+Task defaults read datasets from `~/Datasets`; `~` is expanded when the files are read, so CLI overrides such as
+`env.scene.motion_reference.motion_buffers.<name>.path=...` may use it too.
+
+| Data | Default path | Source |
+|---|---|---|
+| Deep Whole-body Parkour motions | `~/Datasets/Deep-Wholebody-Parkour_Dataset` | [Google Drive](https://drive.google.com/drive/folders/1dpSYHVhP1kFdBK5ixh_f_3g0vcbyC08f?usp=drive_link) |
+| Hiking in the Wild (parkour) | `~/Datasets/hiking-in-the-wild_Data&Model/data&model/parkour_motion_reference` | project release |
+| OMOMO (perceptive HOI) | `~/Datasets/OMOMO/retargeted`, objects in `~/Datasets/OMOMO/data/captured_objects` | OMOMO release |
+| LAFAN1 (BeyondMimic) | `~/Datasets/UbisoftLAFAN1_GMR_g1_29dof_torsoBase_retargetted_instinctnpz` | retargeted LAFAN1 |
+
+A cfg's `__post_init__` derives some fields from these paths and does not run again after a CLI override; the
+affected fields are documented in the motion-file and terrain cfg docstrings.
+
+### Physics backends
+
+Every task has a PhysX id (`*-v0`, the default), a Newton id (`*-Newton-v0`) and an OvPhysX id (`*-OvPhysx-v0`), each
+with a `-Play-v0` variant. The backend ids register the same env cfg with that backend's presets selected
+(`tasks/utils/backends.py`), so `--task Instinct-Parkour-Target-Amp-G1-v0 physics=ovphysx` gives the same cfg as
+`--task Instinct-Parkour-Target-Amp-G1-OvPhysx-v0`. A backend id rejects a `physics=` selector naming another backend.
+
+OvPhysX is PhysX without Kit; it runs kitless under `isaaclab -p` and plain `python`. Its Play tasks default to the `viser` viewer
+(`http://localhost:8080`, listening on all interfaces without authentication); `--viz newton_gl|rerun|viser|none`
+overrides it.
+
+```bash
+docker compose --env-file .env.base run --rm --no-deps instinctlab -c \
+    "python scripts/instinct_rl/play.py --task Instinct-Perceptive-Shadowing-G1-OvPhysx-Play-v0 --load_run <run>"
+```
+
+Each backend has its own native joint and body order. The G1 cfgs set `ArticulationCfg.joint_ordering` to
+`G1_29DOF_POLICY_JOINT_ORDER_V1` and `body_ordering` to `G1_29DOF_BODY_ORDER` (Isaac Sim PhysX's order), both in
+`assets/unitree_g1.py`, so joint- and body-indexed robot tensors use the same order on every backend. Components that
+read the robot through their own views (motion reference, volume points) take the order from the articulation cfg
+(`instinctlab.utils.prims`). Observations, actions and commands select joints and bodies by name, so the network I/O
+is the same on every backend.
+
+### Validated matrix
+
+Every family below was checked on PhysX and Newton (layout snapshot against the Isaac Lab EA baseline, full/partial
+and int32/int64 resets, a short train and resume): locomotion (`Instinct-Locomotion-Flat-G1-v0`), whole-body
+shadowing (`Instinct-Shadowing-WholeBody-Plane-G1-v0`), BeyondMimic (`Instinct-BeyondMimic-Plane-G1-v0`), perceptive
+shadowing (`Instinct-Perceptive-Shadowing-G1-v0`), perceptive VAE (`Instinct-Perceptive-Vae-G1-v0`), perceptive HOI
+(`Instinct-Perceptive-HOI-Shadowing-G1-v0`) and parkour (`Instinct-Parkour-Target-Amp-G1-v0`), each with its
+`-Newton-v0` variant. Behavior differences against Isaac Lab EA are listed in
+[`agents/UPGRADE_ISAACLAB300EA_TO_ISAACLAB300GA_LOG.md`](agents/UPGRADE_ISAACLAB300EA_TO_ISAACLAB300GA_LOG.md).
+
+The `-OvPhysx-v0` variants were checked against main's PhysX rows: layout identical up to the backend order, resets,
+a short train and resume (parkour, perceptive shadowing, HOI), and the DWP and Hiking checkpoints, which play without
+falls as on PhysX. See [`agents/UPGRADE_OVPHYSX_PLAN.md`](agents/UPGRADE_OVPHYSX_PLAN.md).
+
+### Unsupported combinations
+
+- `TorqueMonitorSensor` (no task uses it) needs PhysX tensor views and raises `NotImplementedError` on Newton and
+  OvPhysX.
+- OvPhysX under Kit: Isaac Lab rejects OvPhysX together with a Kit requirement (the Kit viewer, RTX cameras,
+  `--video` through Kit).
+- NVIDIA drivers older than 580: the image's PyTorch is built for CUDA 13.0 and cannot use the GPU.
+- Distributed (multi-GPU) training is not validated on this branch.
 
 ## Documentation of Critical Components
 
@@ -99,6 +197,14 @@ To make the `pre-commit` run automatically on every commit, you can use the foll
 pre-commit install
 ```
 
+## Scripts Folder Conventions
+
+The `scripts/` directory is for entry scripts only. A script may import other modules, but code under
+`scripts/` must **never be imported by other code**. The single exception is `cli_args.py`, which
+originates from the `rsl_rl` workflow and is kept as-is. If you find code that should be reused, put
+it in a `pip`-installable package (e.g. under `source/<package>/`) instead of importing it across
+`scripts/`.
+
 ## Train your own projects
 
 ***To preserve your code development and progress. PLEASE create your own repository as an individual project by referring to https://isaac-sim.github.io/IsaacLab/main/source/overview/own-project/index.html***
@@ -127,6 +233,14 @@ gym.register(
 ```
 
 ## Troubleshooting
+
+### Missing `libGL.so.1` on headless servers
+
+When running on a headless server (e.g., cloud VMs without a display), Isaac Sim requires OpenGL system libraries even in headless mode. Install them with:
+
+```bash
+apt install -y libgl1 libglib2.0-0 libsm6 libxext6 libxrender-dev libgomp1
+```
 
 ### Pylance Missing Indexing of Extensions
 

@@ -1,49 +1,26 @@
 from __future__ import annotations
 
-import torch
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING
 
-import isaacsim.core.utils.stage as stage_utils
-import omni.physics.tensors.impl.api as physx
-from isaacsim.core.prims import XFormPrim
-
-import isaaclab.utils.math as math_utils
-from isaaclab.sensors.camera import CameraData
-
-from ..grouped_ray_caster import GroupedRayCasterCamera
-from .noisy_camera import NoisyCameraMixin
-from .noisy_raycaster_camera import NoisyRayCasterCamera
+from instinctlab.utils.backend_dispatch import create_backend_component
 
 if TYPE_CHECKING:
-    from .noisy_grouped_raycaster_camera_cfg import NoisyGroupedRayCasterCameraCfg
+    from instinctlab.sensors.noisy_camera.noisy_grouped_raycaster_camera_cfg import NoisyGroupedRayCasterCameraCfg
 
 
-class NoisyGroupedRayCasterCamera(NoisyCameraMixin, GroupedRayCasterCamera):
-    cfg: NoisyGroupedRayCasterCameraCfg
+class NoisyGroupedRayCasterCamera:
+    """Construct the noisy grouped ray-caster camera for the active physics backend."""
 
-    def _initialize_impl(self):
-        super()._initialize_impl()  # type: ignore
-        self.build_noise_pipeline()
-        self.build_history_buffers()
-
-    """
-    Operations
-    """
-
-    def reset(self, env_ids: Sequence[int] | None = None):
-        """Reset the sensor and noise pipeline."""
-        super().reset(env_ids)
-        self.reset_noise_pipeline(env_ids)
-        self.reset_history_buffers(env_ids)
-
-    """
-    Implementation
-    """
-
-    def _update_buffers_impl(self, env_ids: Sequence[int]):
-        """Fills the buffers of the sensor data."""
-
-        super()._update_buffers_impl(env_ids)
-        self.apply_noise_pipeline_to_all_data_types(env_ids)
-        self.update_history_buffers(env_ids)
+    def __new__(cls, cfg: NoisyGroupedRayCasterCameraCfg):
+        return create_backend_component(
+            cfg,
+            {
+                "physx": "instinctlab.sensors.noisy_camera.physx_ray_caster_cameras:PhysxNoisyGroupedRayCasterCamera",
+                "ovphysx": (
+                    "instinctlab.sensors.noisy_camera.ovphysx_ray_caster_cameras:OvPhysxNoisyGroupedRayCasterCamera"
+                ),
+                "newton": (
+                    "instinctlab.sensors.noisy_camera.newton_ray_caster_cameras:NewtonNoisyGroupedRayCasterCamera"
+                ),
+            },
+        )

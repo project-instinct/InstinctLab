@@ -8,13 +8,15 @@ import os
 import yaml
 from functools import partial
 
+from isaaclab_visualizers.kit import KitBackendCfg
+
 import isaaclab.envs.mdp as mdp
-from isaaclab.envs import ViewerCfg
 from isaaclab.managers import CurriculumTermCfg
 from isaaclab.managers import RewardTermCfg as RewTermCfg
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTermCfg
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
+from isaaclab.visualizers import VisualizerCfg, WindowCfg
 
 import instinctlab.envs.mdp as instinct_mdp
 import instinctlab.tasks.shadowing.mdp as shadowing_mdp
@@ -24,24 +26,22 @@ import instinctlab.tasks.shadowing.whole_body.shadowing_env_cfg as shadowing_cfg
 # Pre-defined configs
 ##
 from instinctlab.assets.unitree_g1 import (
+    G1_29DOF_POLICY_JOINT_ORDER_V1,
     G1_29DOF_TORSOBASE_POPSICLE_CFG,
+    G1_REFERENCE_CFG,
     G1_29Dof_TorsoBase_symmetric_augmentation_joint_mapping,
     G1_29Dof_TorsoBase_symmetric_augmentation_joint_reverse_buf,
     beyondmimic_action_scale,
     beyondmimic_g1_29dof_actuators,
 )
 from instinctlab.managers import MultiRewardCfg
-from instinctlab.monitors import (
-    ActuatorMonitorTerm,
-    MonitorTermCfg,
-    RewardSumMonitorTerm,
-    ShadowingBasePosMonitorTerm,
-    ShadowingJointReferenceMonitorTerm,
-)
+from instinctlab.monitors import MonitorTermCfg
 from instinctlab.motion_reference import MotionReferenceManagerCfg
 from instinctlab.motion_reference.motion_files.aistpp_motion_cfg import AistppMotionCfg as AistppMotionCfgBase
 from instinctlab.motion_reference.motion_files.amass_motion_cfg import AmassMotionCfg as AmassMotionCfgBase
 from instinctlab.motion_reference.utils import motion_interpolate_bilinear
+from instinctlab.tasks.utils.backends import backend_viewers
+from instinctlab.utils.config import set_cfg_joint_order
 from instinctlab.utils.humanoid_ik import HumanoidSmplRotationalIK
 
 combine_method = "prod"
@@ -199,9 +199,9 @@ class AmassMotionCfg(AmassMotionCfgBase):
 
 
 motion_reference_cfg = MotionReferenceManagerCfg(
-    prim_path="{ENV_REGEX_NS}/Robot/torso_link",
+    prim_path="{ENV_REGEX_NS}/Robot",
     robot_model_path=G1_CFG.spawn.asset_path,
-    reference_prim_path="/World/envs/env_.*/RobotReference/torso_link",
+    reference_prim_path="/World/envs/env_[^/]+/RobotReference",
     link_of_interests=[
         "pelvis",
         "torso_link",
@@ -239,6 +239,7 @@ motion_reference_cfg = MotionReferenceManagerCfg(
     symmetric_augmentation_link_mapping=None,
     symmetric_augmentation_joint_mapping=None,
     symmetric_augmentation_joint_reverse_buf=None,
+    symmetric_augmentation_joint_names=list(G1_29DOF_POLICY_JOINT_ORDER_V1),
     frame_interval_s=0.02,
     update_period=0.02,
     num_frames=10,
@@ -285,6 +286,22 @@ class G1PlaneShadowingEnvCfg(shadowing_cfg.ShadowingEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        joint_order = list(G1_29DOF_POLICY_JOINT_ORDER_V1)
+        set_cfg_joint_order(self.actions.joint_pos, joint_order)
+        self.observations.policy.joint_pos.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.policy.joint_vel.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.critic.joint_pos.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.critic.joint_vel.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        set_cfg_joint_order(self.commands.joint_pos_ref_command.asset_cfg, joint_order)
+        set_cfg_joint_order(self.commands.joint_vel_ref_command.asset_cfg, joint_order)
 
         # add link_of_interests to the policy observation
         if self.observations.policy.__dict__.get("link_pos", None) is not None:
@@ -375,7 +392,7 @@ class G1PlaneShadowingEnvCfg_PLAY(G1PlaneShadowingEnvCfg):
         num_envs=1,
         env_spacing=2.5,
         robot=G1_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot"),
-        robot_reference=G1_CFG.replace(prim_path="{ENV_REGEX_NS}/RobotReference"),
+        robot_reference=G1_REFERENCE_CFG.replace(prim_path="{ENV_REGEX_NS}/RobotReference"),
         motion_reference=motion_reference_cfg.replace(
             debug_vis=True,
             # motion_buffers={
@@ -413,16 +430,19 @@ class G1PlaneShadowingEnvCfg_PLAY(G1PlaneShadowingEnvCfg):
             # },
         ),
     )
-    viewer: ViewerCfg = ViewerCfg(
-        eye=[4.0, 0.75, 1.0],
-        lookat=[0.0, 0.75, 0.0],
-        origin_type="asset_root",
-        asset_name="robot",
-    )
 
     def __post_init__(self):
         # post init of parent
         super().__post_init__()
+
+        self.sim.visualizer_cfgs = backend_viewers(
+            VisualizerCfg(
+                backend=KitBackendCfg(origin_type="asset", origin_track_path="robot"),
+                eye=(4.0, 0.75, 1.0),
+                lookat=(0.0, 0.75, 0.0),
+                window=WindowCfg(size=(1280, 720)),
+            )
+        )
 
         # spawn the robot randomly in the grid (instead of their terrain levels)
         self.scene.terrain.max_init_terrain_level = None
@@ -455,7 +475,7 @@ class G1PlaneShadowingEnvCfg_PLAY(G1PlaneShadowingEnvCfg):
 
         # add PLAY-specific monitor term
         # self.monitors.shoulder_actuator = MonitorTermCfg(
-        #     func=ActuatorMonitorTerm,
+        #     func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
         #     params={
         #         "asset_cfg": SceneEntityCfg(name="robot", joint_names="left_shoulder_roll.*"),
         #         "torque_plot_scale": 1e-2,
@@ -464,7 +484,7 @@ class G1PlaneShadowingEnvCfg_PLAY(G1PlaneShadowingEnvCfg):
         #     },
         # )
         # self.monitors.waist_actuator = MonitorTermCfg(
-        #     func=ActuatorMonitorTerm,
+        #     func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
         #     params={
         #         "asset_cfg": SceneEntityCfg(name="robot", joint_names="waist_roll.*"),
         #         "torque_plot_scale": 1e-2,
@@ -473,7 +493,7 @@ class G1PlaneShadowingEnvCfg_PLAY(G1PlaneShadowingEnvCfg):
         #     },
         # )
         # self.monitors.knee_actuator = MonitorTermCfg(
-        #     func=ActuatorMonitorTerm,
+        #     func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
         #     params={
         #         "asset_cfg": SceneEntityCfg(name="robot", joint_names="left_knee.*"),
         #         "torque_plot_scale": 1e-2,
@@ -482,10 +502,10 @@ class G1PlaneShadowingEnvCfg_PLAY(G1PlaneShadowingEnvCfg):
         #     },
         # )
         # self.monitors.reward_sum = MonitorTermCfg(
-        #     func=RewardSumMonitorTerm,
+        #     func="instinctlab.monitors.monitors:RewardSumMonitorTerm",
         # )
         # self.monitors.reference_stat_case = MonitorTermCfg(
-        #     func=ShadowingJointReferenceMonitorTerm,
+        #     func="instinctlab.monitors.monitors:ShadowingJointReferenceMonitorTerm",
         #     params=dict(
         #         reference_cfg=SceneEntityCfg(
         #             "motion_reference",
@@ -496,7 +516,7 @@ class G1PlaneShadowingEnvCfg_PLAY(G1PlaneShadowingEnvCfg):
         #     ),
         # )
         # self.monitors.shadowing_base_pos = MonitorTermCfg(
-        #     func=ShadowingBasePosMonitorTerm,
+        #     func="instinctlab.monitors.monitors:ShadowingBasePosMonitorTerm",
         #     params=dict(
         #         robot_cfg=SceneEntityCfg("robot"),
         #         motion_reference_cfg=SceneEntityCfg("motion_reference"),

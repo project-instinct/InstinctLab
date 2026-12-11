@@ -10,7 +10,8 @@ if TYPE_CHECKING:
     from isaaclab.assets import Articulation, RigidObject
     from isaaclab.envs import ManagerBasedEnv
 
-    from instinctlab.motion_reference import MotionReferenceData, MotionReferenceManager
+    from instinctlab.motion_reference import MotionReferenceData
+    from instinctlab.motion_reference.motion_reference_manager import MotionReferenceManagerBase
 
 """
 Sampling masks.
@@ -19,34 +20,34 @@ Sampling masks.
 
 def resample_base_plane_pos_ref_mask(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_ratio: float = 0.5,
 ):
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     data.base_pos_plane_mask[env_ids] = ~(torch.rand_like(data.base_pos_plane_mask[env_ids]) < maskout_ratio)
 
 
 def resample_base_height_pos_ref_mask(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_ratio: float = 0.5,
 ):
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     data.base_pos_height_mask[env_ids] = ~(torch.rand_like(data.base_pos_height_mask[env_ids]) < maskout_ratio)
 
 
 def resample_base_position_ref_mask(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_ratio: float = 0.5,
 ):
     """Sample and maskout both pos_plane_mask and pos_height_mask together."""
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     mask = torch.rand_like(data.base_pos_plane_mask[env_ids]) < maskout_ratio
     data.base_pos_plane_mask[env_ids] = ~mask
@@ -55,34 +56,34 @@ def resample_base_position_ref_mask(
 
 def resample_base_orientation_ref_mask(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_ratio: float = 0.5,
 ):
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     data.base_orientation_mask[env_ids] = ~(torch.rand_like(data.base_orientation_mask[env_ids]) < maskout_ratio)
 
 
 def resample_base_heading_ref_mask(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_ratio: float = 0.5,
 ):
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     data.base_heading_mask[env_ids] = ~(torch.rand_like(data.base_heading_mask[env_ids]) < maskout_ratio)
 
 
 def resample_base_rotation_ref_mask(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_ratio: float = 0.5,
 ):
     """Sample and maskout both orientation_mask and heading_mask together."""
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     mask = torch.rand_like(data.base_orientation_mask[env_ids]) < maskout_ratio
     data.base_orientation_mask[env_ids] = ~mask
@@ -96,7 +97,7 @@ Compute Mask based on the reference data.
 
 def maskout_base_height_pos_ref_on_orientation(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_threshold: float = 0.5,
 ):
@@ -106,7 +107,7 @@ def maskout_base_height_pos_ref_on_orientation(
     Args:
         maskout_threshold: the threshold in radians.
     """
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     leading_dims = data.base_quat_w[env_ids].shape[:-1]
     roll_ref, pitch_ref, _ = math_utils.euler_xyz_from_quat(data.base_quat_w[env_ids].reshape(-1, 4))  # (B*,)
@@ -118,7 +119,7 @@ def maskout_base_height_pos_ref_on_orientation(
 
 def maskout_base_pos_ref_on_orientation(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_threshold: float = 0.5,
     maskout_prob: float = 1.0,
@@ -126,7 +127,7 @@ def maskout_base_pos_ref_on_orientation(
     """Mask out the base_pos_plane_mask and base_pos_height_mask at a given probability when the reference roll/pitch
     is larger than the threshold. Recommend to use in `interval` mode and apply in each env_step.
     """
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     leading_dims = data.base_quat_w[env_ids].shape[:-1]
     roll_ref, pitch_ref, _ = math_utils.euler_xyz_from_quat(data.base_quat_w[env_ids].reshape(-1, 4))  # (B*,)
@@ -140,11 +141,11 @@ def maskout_base_pos_ref_on_orientation(
 
 def maskout_base_plane_pos_ref_on_height(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     maskout_threshold: float = 0.5,  # height threshold in meters
 ):
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     leading_dims = data.base_quat_w[env_ids].shape[:-1]
     height_ref = data.base_pos_w[env_ids, :, 2]  # (num_envs, num_keyframes)
@@ -154,11 +155,11 @@ def maskout_base_plane_pos_ref_on_height(
 
 def maskout_base_pos_ref(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
 ):
     """Mask out the base pos reference data on every motion reference."""
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: MotionReferenceData = motion_reference.data
     data.base_pos_plane_mask[env_ids] = 0
     data.base_pos_height_mask[env_ids] = 0
@@ -166,7 +167,7 @@ def maskout_base_pos_ref(
 
 def maskout_joint_ref(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
 ):
     """Mask out the wrist reference data on every motion reference.
@@ -174,12 +175,15 @@ def maskout_joint_ref(
     Args:
         wrist_name_expr: the regular expression to match the wrist names.
     """
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
+    if isinstance(env_ids, slice):
+        env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
     joint_ids = motion_ref_cfg.joint_ids
+    if isinstance(joint_ids, slice):
+        joint_ids = torch.arange(motion_reference.data.joint_pos_mask.shape[-1], device=env.device)[joint_ids]
     # generate meshgrid for env_ids and joint_ids
-    if isinstance(joint_ids, (list, tuple)):
-        joint_ids = torch.tensor(joint_ids, dtype=torch.long, device=motion_reference.device)
-    env_ids_, joint_ids_ = torch.meshgrid(env_ids, joint_ids)
+    # meshgrid requires matching dtypes; step resets pass int32 env ids while resolved joint ids are long
+    env_ids_, joint_ids_ = torch.meshgrid(env_ids.long(), joint_ids.long(), indexing="ij")
     env_ids_ = env_ids_.reshape(-1)
     joint_ids_ = joint_ids_.reshape(-1)
     # mask out the wrist reference data
@@ -194,16 +198,22 @@ def maskout_joint_ref(
 
 def maskout_link_ref(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
 ):
     """Mask out the link reference data on every motion reference.
     NOTE: This implementation uses motion_ref_cfg.link_ids. There is NO need to assign asset_cfg.link_names
     """
-    motion_reference: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
+    if isinstance(env_ids, slice):
+        env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
+    # resolved link indices, already a device tensor or slice(None)
+    link_ids = motion_ref_cfg.body_ids
+    if isinstance(link_ids, slice):
+        link_ids = torch.arange(motion_reference.data.link_pos_mask.shape[-1], device=env.device)[link_ids]
     # generate meshgrid for env_ids and link_ids
-    link_ids = torch.tensor(motion_ref_cfg.body_ids, dtype=torch.long, device=env_ids.device)
-    env_ids_, link_ids_ = torch.meshgrid(env_ids, link_ids)
+    # meshgrid requires matching dtypes; step resets pass int32 env ids while resolved link ids are long
+    env_ids_, link_ids_ = torch.meshgrid(env_ids.long(), link_ids.long(), indexing="ij")
     env_ids_ = env_ids_.reshape(-1)
     link_ids_ = link_ids_.reshape(-1)
     # mask out the link reference data
@@ -218,7 +228,7 @@ def maskout_link_ref(
 
 def reset_robot_state_by_reference_gaussian_randomization_scale(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     position_offset: list = [0.0, 0.0, 0.0],
@@ -233,7 +243,10 @@ def reset_robot_state_by_reference_gaussian_randomization_scale(
     reverse_gaussian: bool = True,  # higher scale at start/end, lower scale at middle
 ):
     asset: RigidObject | Articulation = env.scene[asset_cfg.name]
-    motion_ref: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_ref: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
+
+    if isinstance(env_ids, slice):
+        env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
 
     # no reset the motion reference object
     # motion reference (as sensor) is already reset(ed) in scene.reset(...)
@@ -278,8 +291,8 @@ def reset_robot_state_by_reference_gaussian_randomization_scale(
         base_quat_w = motion_ref_init_state.base_quat_w
 
     # write the root pose to the simulation
-    asset.write_root_pose_to_sim(
-        torch.cat(
+    asset.write_root_pose_to_sim_index(
+        root_pose=torch.cat(
             [
                 base_pos_w,
                 base_quat_w,
@@ -306,8 +319,8 @@ def reset_robot_state_by_reference_gaussian_randomization_scale(
         base_ang_vel_w += vel_samples[:, 3:6]
 
     # write the root velocity to the simulation
-    asset.write_root_velocity_to_sim(
-        torch.cat(
+    asset.write_root_velocity_to_sim_index(
+        root_velocity=torch.cat(
             [
                 base_lin_vel_w,
                 base_ang_vel_w,
@@ -329,8 +342,8 @@ def reset_robot_state_by_reference_gaussian_randomization_scale(
         joint_pos += joint_pos_noise
 
     # write the joint state to the simulation
-    asset.write_joint_state_to_sim(
-        joint_pos,
-        joint_vel,
+    asset.write_joint_state_to_sim_index(
+        position=joint_pos,
+        velocity=joint_vel,
         env_ids=env_ids,
     )

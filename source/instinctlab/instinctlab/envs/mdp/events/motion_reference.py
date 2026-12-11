@@ -6,46 +6,17 @@ import tqdm
 from typing import TYPE_CHECKING
 
 import isaaclab.utils.math as math_utils
-from isaaclab.assets import Articulation, RigidObject, RigidObjectCollection
 from isaaclab.managers import SceneEntityCfg
 
-from instinctlab.motion_reference import MotionReferenceManager
 from instinctlab.motion_reference.motion_reference_hoi_data import HoiMotionReferenceData, HoiMotionReferenceState
 
 if TYPE_CHECKING:
+    from isaaclab.assets import Articulation, RigidObject, RigidObjectCollection
     from isaaclab.envs import ManagerBasedEnv
 
     from instinctlab.envs.mdp import BeyondMimicAdaptiveWeighting
     from instinctlab.motion_reference import MotionReferenceData
-
-
-def virtualize_articulation(
-    env: ManagerBasedEnv,
-    env_ids: torch.Tensor | None,
-    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot_reference"),
-):
-    """Virtualize the robot reference (Articulation) in the simulation by removing all
-    their collision shapes and setting their mass to zero.
-    """
-    asset: Articulation = env.scene[asset_cfg.name]
-
-    # resolve environment ids (num_envs)
-    if env_ids is None:
-        env_ids = torch.arange(env.scene.num_envs, dtype=torch.int, device="cpu")
-    else:
-        env_ids = env_ids.cpu().to(torch.int)
-
-    # select all bodies (num_bodies)
-    body_ids = torch.arange(asset.num_bodies, dtype=torch.int, device="cpu")
-
-    # build meshgrid for all environment and body ids
-    env_ids, body_ids = torch.meshgrid(env_ids, body_ids)
-
-    # get the current masses of the bodies (num_assets, num_bodies)
-    masses = asset.root_physx_view.get_masses()
-
-    # set the gravity of the bodies to zero
-    asset.root_physx_view.set_disable_gravities(torch.ones_like(masses).to(torch.bool), env_ids)
+    from instinctlab.motion_reference.motion_reference_manager import MotionReferenceManagerBase
 
 
 def match_motion_ref_with_scene(
@@ -55,13 +26,13 @@ def match_motion_ref_with_scene(
 ):
     """Match information between motion reference and the scene, use at 'startup' stage."""
     print("[Event] Match motion reference with scene.")
-    motion_ref: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_ref: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     motion_ref.match_scene(env.scene)
 
 
 def reset_robot_state_by_reference(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
     position_offset: list = [0.0, 0.0, 0.1],
@@ -88,7 +59,10 @@ def reset_robot_state_by_reference(
         randomize_joint_pos_range: Optional joint position randomization range (min, max).
     """
     asset: RigidObject | Articulation = env.scene[asset_cfg.name]
-    motion_ref: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_ref: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
+
+    if isinstance(env_ids, slice):
+        env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
 
     # reset the motion reference object
     # motion reference (as sensor) is already reset(ed) in scene.reset(...)
@@ -123,8 +97,8 @@ def reset_robot_state_by_reference(
         base_quat_w = motion_ref_init_state.base_quat_w
 
     # write the root pose to the simulation
-    asset.write_root_pose_to_sim(
-        torch.cat(
+    asset.write_root_pose_to_sim_index(
+        root_pose=torch.cat(
             [
                 base_pos_w,
                 base_quat_w,
@@ -150,8 +124,8 @@ def reset_robot_state_by_reference(
         base_ang_vel_w += vel_samples[:, 3:6]
 
     # write the root velocity to the simulation
-    asset.write_root_velocity_to_sim(
-        torch.cat(
+    asset.write_root_velocity_to_sim_index(
+        root_velocity=torch.cat(
             [
                 base_lin_vel_w,
                 base_ang_vel_w,
@@ -172,9 +146,9 @@ def reset_robot_state_by_reference(
         joint_pos += joint_pos_noise
 
     # write the joint state to the simulation
-    asset.write_joint_state_to_sim(
-        joint_pos,
-        joint_vel,
+    asset.write_joint_state_to_sim_index(
+        position=joint_pos,
+        velocity=joint_vel,
         env_ids=env_ids,
     )
 
@@ -206,12 +180,14 @@ def _apply_rigid_object_states(
         invalid_object_pos: If not None, set invalid objects to this position (e.g. to hide them).
             If None, invalid objects are not updated.
     """
+    from isaaclab.assets.rigid_object.base_rigid_object import BaseRigidObject
+
     # Ensure env_ids is on the same device as data
     if env_ids.device != object_pos.device:
         env_ids = env_ids.to(object_pos.device)
 
     device = object_pos.device
-    identity_quat = torch.tensor([1.0, 0.0, 0.0, 0.0], device=device, dtype=object_quat.dtype)
+    identity_quat = torch.tensor([0.0, 0.0, 0.0, 1.0], device=device, dtype=object_quat.dtype)
     zero_vel = torch.zeros(3, device=device, dtype=object_lin_vel.dtype)
 
     if rigid_object_collection_cfg is not None:
@@ -236,11 +212,11 @@ def _apply_rigid_object_states(
                     dim=-1,
                 )
 
-                collection.write_object_link_pose_to_sim(
-                    root_pose.unsqueeze(1), env_ids=valid_env_ids, object_ids=obj_idx
+                collection.write_body_link_pose_to_sim_index(
+                    body_poses=root_pose.unsqueeze(1), env_ids=valid_env_ids, body_ids=[obj_idx]
                 )
-                collection.write_object_link_velocity_to_sim(
-                    root_velocity.unsqueeze(1), env_ids=valid_env_ids, object_ids=obj_idx
+                collection.write_body_link_velocity_to_sim_index(
+                    body_velocities=root_velocity.unsqueeze(1), env_ids=valid_env_ids, body_ids=[obj_idx]
                 )
 
             # Optionally set invalid objects to a fixed position
@@ -257,11 +233,11 @@ def _apply_rigid_object_states(
                 invalid_ang_vel = zero_vel.unsqueeze(0).expand(n_invalid, 3)
                 root_pose = torch.cat([invalid_pos, invalid_quat], dim=-1)
                 root_velocity = torch.cat([invalid_lin_vel, invalid_ang_vel], dim=-1)
-                collection.write_object_link_pose_to_sim(
-                    root_pose.unsqueeze(1), env_ids=invalid_env_ids, object_ids=obj_idx
+                collection.write_body_link_pose_to_sim_index(
+                    body_poses=root_pose.unsqueeze(1), env_ids=invalid_env_ids, body_ids=[obj_idx]
                 )
-                collection.write_object_link_velocity_to_sim(
-                    root_velocity.unsqueeze(1), env_ids=invalid_env_ids, object_ids=obj_idx
+                collection.write_body_link_velocity_to_sim_index(
+                    body_velocities=root_velocity.unsqueeze(1), env_ids=invalid_env_ids, body_ids=[obj_idx]
                 )
         return
 
@@ -276,7 +252,7 @@ def _apply_rigid_object_states(
         if entity_name not in scene_keys:
             continue
         asset = env.scene[entity_name]
-        if not isinstance(asset, RigidObject):
+        if not isinstance(asset, BaseRigidObject):
             continue
 
         valid_mask = object_validity[:, obj_idx]
@@ -294,8 +270,8 @@ def _apply_rigid_object_states(
                 dim=-1,
             )
 
-            asset.write_root_pose_to_sim(root_pose, env_ids=valid_env_ids)
-            asset.write_root_velocity_to_sim(root_velocity, env_ids=valid_env_ids)
+            asset.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=valid_env_ids)
+            asset.write_root_velocity_to_sim_index(root_velocity=root_velocity, env_ids=valid_env_ids)
 
         # Optionally set invalid objects to a fixed position
         if invalid_object_pos is not None and (~valid_mask).any():
@@ -311,13 +287,13 @@ def _apply_rigid_object_states(
             invalid_ang_vel = zero_vel.unsqueeze(0).expand(n_invalid, 3)
             root_pose = torch.cat([invalid_pos, invalid_quat], dim=-1)
             root_velocity = torch.cat([invalid_lin_vel, invalid_ang_vel], dim=-1)
-            asset.write_root_pose_to_sim(root_pose, env_ids=invalid_env_ids)
-            asset.write_root_velocity_to_sim(root_velocity, env_ids=invalid_env_ids)
+            asset.write_root_pose_to_sim_index(root_pose=root_pose, env_ids=invalid_env_ids)
+            asset.write_root_velocity_to_sim_index(root_velocity=root_velocity, env_ids=invalid_env_ids)
 
 
 def reset_rigid_objects_state_by_reference(
     env: ManagerBasedEnv,
-    env_ids: torch.Tensor,
+    env_ids: torch.Tensor | slice,
     motion_ref_cfg: SceneEntityCfg = SceneEntityCfg("motion_reference"),
     rigid_object_collection_cfg: SceneEntityCfg | None = None,
 ):
@@ -325,7 +301,9 @@ def reset_rigid_objects_state_by_reference(
 
     This function intentionally uses object index order and ignores object-name matching.
     """
-    motion_ref: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_ref: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
+    if isinstance(env_ids, slice):
+        env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
     init_state = motion_ref.get_init_reference_state(env_ids)
 
     if not isinstance(init_state, HoiMotionReferenceState):
@@ -336,7 +314,7 @@ def reset_rigid_objects_state_by_reference(
         return
 
     # init_state is already indexed by env_ids (get_init_reference_state returns state[env_ids]),
-    # so its tensors have shape [len(env_ids), ...] with row i mapping to env_ids[i].
+    # so its tensors have shape [num_selected_envs, ...] with row i mapping to env_ids[i].
     # Do NOT index again with env_ids—that treats env IDs (e.g. 2) as positional indices
     # and causes out-of-bounds when a subset of envs reset (e.g. env_ids=[2] → tensor has 1 row).
     env_ids_t = torch.as_tensor(env_ids, device=init_state.object_pos_w.device)
@@ -369,7 +347,7 @@ def update_rigid_objects_state_by_reference(
         invalid_object_pos: If not None, set invalid (non-visible) objects to this position
             (e.g. to hide them far from the scene). If None, invalid objects are not updated.
     """
-    motion_ref: MotionReferenceManager = env.scene[motion_ref_cfg.name]
+    motion_ref: MotionReferenceManagerBase = env.scene[motion_ref_cfg.name]
     data: HoiMotionReferenceData = motion_ref.data
     scene_object_names = getattr(motion_ref.cfg, "scene_object_names", None)
     if not scene_object_names:
@@ -384,7 +362,7 @@ def update_rigid_objects_state_by_reference(
     # Always use all env ids to avoid block index / out-of-bounds when interval event passes a subset.
     # Object pose updates must run for all envs to keep motion reference in sync.
     num_envs = env.scene.num_envs
-    all_env_ids = torch.arange(num_envs, device=data.object_pos_w.device, dtype=torch.long)
+    all_env_ids = torch.arange(num_envs, device=data.object_pos_w.torch.device, dtype=torch.long)
 
     # data shape is [N, T, O, ...]; use the first target frame.
     _apply_rigid_object_states(

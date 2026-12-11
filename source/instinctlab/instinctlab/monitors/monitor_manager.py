@@ -6,8 +6,6 @@ from abc import abstractmethod
 from prettytable import PrettyTable
 from typing import TYPE_CHECKING, Sequence
 
-import omni.physics.tensors.impl.api as physx
-
 from isaaclab.managers import ManagerBase, ManagerTermBase, SceneEntityCfg
 from isaaclab.sensors import SensorBase
 
@@ -22,7 +20,8 @@ class MonitorSensor(SensorBase):
 
     def _initialize_impl(self):
         super()._initialize_impl()
-        self._physics_sim_view = physx.create_simulation_view(self._backend)
+
+        self._physics_sim_view = self._backend_manager.get_physics_sim_view()
 
     # def _update_buffers_impl(self, env_ids: Sequence[int]):
 
@@ -49,7 +48,7 @@ class MonitorTerm(ManagerTermBase):
         """Called after each environment step to acquire data from the environment."""
         pass
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         # placeholder
         pass
 
@@ -99,8 +98,9 @@ class MonitorManager(ManagerBase):
     """
 
     @property
-    def active_terms(self) -> dict[str, MonitorTerm]:
-        return self._terms
+    def active_terms(self) -> list[str]:
+        """Names of the active monitor terms (standard ``ManagerBase`` contract)."""
+        return list(self._terms.keys())
 
     @property
     def has_debug_vis_implementation(self) -> bool:
@@ -123,7 +123,7 @@ class MonitorManager(ManagerBase):
                 monitor_infos[f"Step_Monitor/{term_name}_{key}"] = value
         return monitor_infos
 
-    def reset(self, env_ids: Sequence[int], is_episode=False):
+    def reset(self, env_ids: torch.Tensor | slice, is_episode=False):
         monitor_infos = dict()
         for term_name, term in self._terms.items():
             if isinstance(term, MonitorTerm):
@@ -136,7 +136,7 @@ class MonitorManager(ManagerBase):
     def get_active_iterable_terms(self, env_idx: int) -> Sequence[tuple[str, Sequence[float]]]:
         """Get the active iterable terms for the given environment index."""
         iterable_terms = []
-        for term_name, term in self.active_terms.items():
+        for term_name, term in self._terms.items():
             if isinstance(term, MonitorTerm):
                 term_data = term.get_log(is_episode=False)
                 term_data_list = []

@@ -4,6 +4,10 @@ import torch
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
 
+import warp as wp
+
+from isaaclab.utils.warp import ProxyArray
+
 import instinctlab.utils.torch as torch_utils
 
 from .motion_reference_data import MotionReferenceData, MotionReferenceState, MotionSequence
@@ -22,7 +26,7 @@ class HoiMotionSequence(MotionSequence):
     object_quat_w: torch.Tensor = None  # type: ignore
     """ The quaternions of the objects (w.r.t the world).
 
-    Shape: [N, num_frames, num_objects, 4], in (w, x, y, z), N is the batch size.
+    Shape: [N, num_frames, num_objects, 4], in (x, y, z, w), N is the batch size.
     """
 
     object_lin_vel_w: torch.Tensor = None  # type: ignore
@@ -100,10 +104,10 @@ class HoiMotionSequence(MotionSequence):
             object_ang_vel_w=torch.zeros(batch_size, num_frames, num_objects, 3, device=device),
             object_validity=torch.zeros(batch_size, num_frames, num_objects, dtype=torch.bool, device=device),
         )
-        return_.base_quat_w[:, :, 0] = 1.0  # Set the w component of the quaternion to 1.0
-        return_.link_quat_b[:, :, :, 0] = 1.0  # Set the w component of the link quaternions to 1.0
-        return_.link_quat_w[:, :, :, 0] = 1.0  # Set the w component of the link quaternions to 1.0
-        return_.object_quat_w[:, :, :, 0] = 1.0  # Set the w component of the object quaternions to 1.0
+        return_.base_quat_w[:, :, 3] = 1.0
+        return_.link_quat_b[:, :, :, 3] = 1.0
+        return_.link_quat_w[:, :, :, 3] = 1.0
+        return_.object_quat_w[:, :, :, 3] = 1.0
         return return_
 
     @staticmethod
@@ -167,11 +171,11 @@ class HoiMotionSequence(MotionSequence):
                 batch_sizes=buffer_lengths, data_shape=(num_objects,), device=device, dtype=torch.bool
             ),  # type: ignore
         )
-        # Set the w component of the quaternion to 1.0
-        return_.base_quat_w.fill_data(torch.tensor([1.0, 0.0, 0.0, 0.0], device=device))  # type: ignore
-        return_.link_quat_b.fill_data(torch.tensor([1.0, 0.0, 0.0, 0.0], device=device).unsqueeze(0).expand(num_links, -1))  # type: ignore
-        return_.link_quat_w.fill_data(torch.tensor([1.0, 0.0, 0.0, 0.0], device=device).unsqueeze(0).expand(num_links, -1))  # type: ignore
-        return_.object_quat_w.fill_data(torch.tensor([1.0, 0.0, 0.0, 0.0], device=device).unsqueeze(0).expand(num_objects, -1))  # type: ignore
+        identity_quat = torch.tensor([0.0, 0.0, 0.0, 1.0], device=device)
+        return_.base_quat_w.fill_data(identity_quat)  # type: ignore
+        return_.link_quat_b.fill_data(identity_quat.unsqueeze(0).expand(num_links, -1))  # type: ignore
+        return_.link_quat_w.fill_data(identity_quat.unsqueeze(0).expand(num_links, -1))  # type: ignore
+        return_.object_quat_w.fill_data(identity_quat.unsqueeze(0).expand(num_objects, -1))  # type: ignore
         return return_
 
 
@@ -188,7 +192,7 @@ class HoiMotionReferenceData(MotionReferenceData):
     object_quat_w: torch.Tensor = None  # type: ignore
     """ The quaternions of the objects (w.r.t the world).
 
-    Shape: [N, num_frames, num_objects, 4], in (w, x, y, z), N is the batch size.
+    Shape: [N, num_frames, num_objects, 4], in (x, y, z, w), N is the batch size.
     """
 
     object_lin_vel_w: torch.Tensor = None  # type: ignore
@@ -223,53 +227,54 @@ class HoiMotionReferenceData(MotionReferenceData):
         scene_object_names: list[str] = None,
     ) -> HoiMotionReferenceData:
         return_ = HoiMotionReferenceData(
-            joint_pos=torch.zeros(num_envs, num_frames, num_joints, device=device),
-            joint_vel=torch.zeros(num_envs, num_frames, num_joints, device=device),
-            joint_pos_mask=torch.ones(num_envs, num_frames, num_joints, device=device, dtype=torch.bool),
-            joint_vel_mask=torch.ones(num_envs, num_frames, num_joints, device=device, dtype=torch.bool),
-            base_pos_w=torch.zeros(num_envs, num_frames, 3, device=device),
-            base_lin_vel_w=torch.zeros(num_envs, num_frames, 3, device=device),
-            base_quat_w=torch.zeros(num_envs, num_frames, 4, device=device),
-            base_ang_vel_w=torch.zeros(num_envs, num_frames, 3, device=device),
-            base_pos_plane_mask=torch.ones(num_envs, num_frames, device=device, dtype=torch.bool),
-            base_pos_height_mask=torch.ones(num_envs, num_frames, device=device, dtype=torch.bool),
-            base_orientation_mask=torch.ones(num_envs, num_frames, device=device, dtype=torch.bool),
-            base_heading_mask=torch.ones(num_envs, num_frames, device=device, dtype=torch.bool),
-            link_pos_b=torch.zeros(num_envs, num_frames, num_links, 3, device=device),
-            link_quat_b=torch.zeros(num_envs, num_frames, num_links, 4, device=device),
-            link_pos_w=torch.zeros(num_envs, num_frames, num_links, 3, device=device),
-            link_quat_w=torch.zeros(num_envs, num_frames, num_links, 4, device=device),
-            link_lin_vel_b=torch.zeros(num_envs, num_frames, num_links, 3, device=device),
-            link_ang_vel_b=torch.zeros(num_envs, num_frames, num_links, 3, device=device),
-            link_lin_vel_w=torch.zeros(num_envs, num_frames, num_links, 3, device=device),
-            link_ang_vel_w=torch.zeros(num_envs, num_frames, num_links, 3, device=device),
-            link_pos_mask=torch.ones(num_envs, num_frames, num_links, device=device, dtype=torch.bool),
-            link_rot_mask=torch.ones(num_envs, num_frames, num_links, device=device, dtype=torch.bool),
-            time_to_target_frame=torch.zeros(num_envs, num_frames, device=device),
-            validity=torch.zeros(num_envs, num_frames, dtype=torch.bool, device=device),
-            object_pos_w=torch.zeros(num_envs, num_frames, num_objects, 3, device=device),
-            object_quat_w=torch.zeros(num_envs, num_frames, num_objects, 4, device=device),
-            object_lin_vel_w=torch.zeros(num_envs, num_frames, num_objects, 3, device=device),
-            object_ang_vel_w=torch.zeros(num_envs, num_frames, num_objects, 3, device=device),
-            object_validity=torch.zeros(num_envs, num_frames, num_objects, dtype=torch.bool, device=device),
+            joint_pos=ProxyArray(wp.zeros((num_envs, num_frames, num_joints), device=str(device))),
+            joint_vel=ProxyArray(wp.zeros((num_envs, num_frames, num_joints), device=str(device))),
+            joint_pos_mask=ProxyArray(wp.ones((num_envs, num_frames, num_joints), dtype=wp.bool, device=str(device))),
+            joint_vel_mask=ProxyArray(wp.ones((num_envs, num_frames, num_joints), dtype=wp.bool, device=str(device))),
+            base_pos_w=ProxyArray(wp.zeros((num_envs, num_frames, 3), device=str(device))),
+            base_lin_vel_w=ProxyArray(wp.zeros((num_envs, num_frames, 3), device=str(device))),
+            base_quat_w=ProxyArray(wp.zeros((num_envs, num_frames, 4), device=str(device))),
+            base_ang_vel_w=ProxyArray(wp.zeros((num_envs, num_frames, 3), device=str(device))),
+            base_pos_plane_mask=ProxyArray(wp.ones((num_envs, num_frames), dtype=wp.bool, device=str(device))),
+            base_pos_height_mask=ProxyArray(wp.ones((num_envs, num_frames), dtype=wp.bool, device=str(device))),
+            base_orientation_mask=ProxyArray(wp.ones((num_envs, num_frames), dtype=wp.bool, device=str(device))),
+            base_heading_mask=ProxyArray(wp.ones((num_envs, num_frames), dtype=wp.bool, device=str(device))),
+            link_pos_b=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 3), device=str(device))),
+            link_quat_b=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 4), device=str(device))),
+            link_pos_w=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 3), device=str(device))),
+            link_quat_w=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 4), device=str(device))),
+            link_lin_vel_b=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 3), device=str(device))),
+            link_ang_vel_b=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 3), device=str(device))),
+            link_lin_vel_w=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 3), device=str(device))),
+            link_ang_vel_w=ProxyArray(wp.zeros((num_envs, num_frames, num_links, 3), device=str(device))),
+            link_pos_mask=ProxyArray(wp.ones((num_envs, num_frames, num_links), dtype=wp.bool, device=str(device))),
+            link_rot_mask=ProxyArray(wp.ones((num_envs, num_frames, num_links), dtype=wp.bool, device=str(device))),
+            time_to_target_frame=ProxyArray(wp.zeros((num_envs, num_frames), device=str(device))),
+            validity=ProxyArray(wp.zeros((num_envs, num_frames), dtype=wp.bool, device=str(device))),
+            object_pos_w=ProxyArray(wp.zeros((num_envs, num_frames, num_objects, 3), device=str(device))),
+            object_quat_w=ProxyArray(wp.zeros((num_envs, num_frames, num_objects, 4), device=str(device))),
+            object_lin_vel_w=ProxyArray(wp.zeros((num_envs, num_frames, num_objects, 3), device=str(device))),
+            object_ang_vel_w=ProxyArray(wp.zeros((num_envs, num_frames, num_objects, 3), device=str(device))),
+            object_validity=ProxyArray(
+                wp.zeros((num_envs, num_frames, num_objects), dtype=wp.bool, device=str(device))
+            ),
             scene_object_names=scene_object_names,
         )
-        return_.base_quat_w[:, :, 0] = 1.0  # Set the w component of the quaternion to 1.0
-        return_.link_quat_b[:, :, :, 0] = 1.0  # Set the w component of the link quaternions to 1.0
-        return_.link_quat_w[:, :, :, 0] = 1.0  # Set the w component of the link quaternions to 1.0
-        return_.object_quat_w[:, :, :, 0] = 1.0  # Set the w component of the object quaternions to 1.0
+        return_.base_quat_w[:, :, 3] = 1.0
+        return_.link_quat_b[:, :, :, 3] = 1.0
+        return_.link_quat_w[:, :, :, 3] = 1.0
+        return_.object_quat_w[:, :, :, 3] = 1.0
         return return_
 
-    def reset(self, env_ids: Sequence[int] | torch.Tensor) -> None:
+    def reset(self, env_ids: torch.Tensor | slice) -> None:
         """Reset the motion reference data for the given env_ids. Zeros tensors and marks as invalid."""
         super().reset(env_ids)
-        env_ids = torch.as_tensor(env_ids, device=self.validity.device)
         parent_field_names = {f.name for f in fields(MotionReferenceData)}
         for field in fields(self):
             if field.name in parent_field_names:
                 continue
             tensor = getattr(self, field.name)
-            if not isinstance(tensor, torch.Tensor) or tensor.shape[0] != self.validity.shape[0]:
+            if not isinstance(tensor, ProxyArray) or tensor.shape[0] != self.validity.shape[0]:
                 continue
 
             if field.name == "object_validity":
@@ -277,7 +282,7 @@ class HoiMotionReferenceData(MotionReferenceData):
             else:
                 tensor[env_ids] = 0
                 if "quat" in field.name:
-                    tensor[env_ids, ..., 0] = 1.0
+                    tensor[env_ids, ..., 3] = 1.0
 
 
 @dataclass
@@ -308,24 +313,24 @@ class HoiMotionReferenceState(MotionReferenceState):
         **kwargs,
     ) -> HoiMotionReferenceState:
         return_ = HoiMotionReferenceState(
-            joint_pos=torch.zeros(num_envs, num_joints, device=device),
-            joint_vel=torch.zeros(num_envs, num_joints, device=device),
-            base_pos_w=torch.zeros(num_envs, 3, device=device),
-            base_quat_w=torch.zeros(num_envs, 4, device=device),
-            base_lin_vel_w=torch.zeros(num_envs, 3, device=device),
-            base_ang_vel_w=torch.zeros(num_envs, 3, device=device),
-            object_pos_w=torch.zeros(num_envs, num_objects, 3, device=device),
-            object_quat_w=torch.zeros(num_envs, num_objects, 4, device=device),
-            object_lin_vel_w=torch.zeros(num_envs, num_objects, 3, device=device),
-            object_ang_vel_w=torch.zeros(num_envs, num_objects, 3, device=device),
-            object_validity=torch.zeros(num_envs, num_objects, dtype=torch.bool, device=device),
+            joint_pos=ProxyArray(wp.zeros((num_envs, num_joints), device=str(device))),
+            joint_vel=ProxyArray(wp.zeros((num_envs, num_joints), device=str(device))),
+            base_pos_w=ProxyArray(wp.zeros((num_envs, 3), device=str(device))),
+            base_quat_w=ProxyArray(wp.zeros((num_envs, 4), device=str(device))),
+            base_lin_vel_w=ProxyArray(wp.zeros((num_envs, 3), device=str(device))),
+            base_ang_vel_w=ProxyArray(wp.zeros((num_envs, 3), device=str(device))),
+            object_pos_w=ProxyArray(wp.zeros((num_envs, num_objects, 3), device=str(device))),
+            object_quat_w=ProxyArray(wp.zeros((num_envs, num_objects, 4), device=str(device))),
+            object_lin_vel_w=ProxyArray(wp.zeros((num_envs, num_objects, 3), device=str(device))),
+            object_ang_vel_w=ProxyArray(wp.zeros((num_envs, num_objects, 3), device=str(device))),
+            object_validity=ProxyArray(wp.zeros((num_envs, num_objects), dtype=wp.bool, device=str(device))),
             scene_object_names=scene_object_names,
         )
-        return_.base_quat_w[:, 0] = 1.0
-        return_.object_quat_w[:, :, 0] = 1.0
+        return_.base_quat_w[:, 3] = 1.0
+        return_.object_quat_w[:, :, 3] = 1.0
         return return_
 
-    def __getitem__(self, idx: Sequence[int] | torch.Tensor | None):
+    def __getitem__(self, idx: torch.Tensor | slice | None):
         if idx is None:
             return self
 

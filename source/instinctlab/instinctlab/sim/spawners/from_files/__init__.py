@@ -1,9 +1,10 @@
 # Copyright (c) 2024, Instinct Lab.
 # SPDX-License-Identifier: MIT
 
-"""Sub-module for spawning assets from mesh files (OBJ, STL, FBX)."""
+"""Sub-module for spawning assets from mesh and URDF files."""
 
-from .from_files import spawn_from_mesh
-from .from_files_cfg import MeshFileCfg
+from .from_files_cfg import UrdfFileCfg
 
-__all__ = ["spawn_from_mesh", "MeshFileCfg"]
+__all__ = ["UrdfFileCfg"]
+
+# MeshFileCfg was removed: use ``isaaclab.sim.MeshFileCfg``.

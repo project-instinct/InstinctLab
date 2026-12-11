@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import os
 import torch
 from typing import Sequence
+
+# Guard expensive GPU->CPU `.all()` bounds checks in ConcatBatchTensor hot paths.
+DEBUG_CHECKS = os.environ.get("INSTINCTLAB_DEBUG_CHECKS", "0") == "1"
 
 
 class ConcatBatchTensor:
@@ -54,11 +58,12 @@ class ConcatBatchTensor:
 
     def _getitem_from_batch_data_idx(self, batch_idx, data_idx):
         assert len(batch_idx) == len(data_idx), "Batch index and data index should have the same length."
-        assert (data_idx < self._batch_sizes[batch_idx]).all(), (
-            f"Data index out of range at {torch.where(data_idx >= self._batch_sizes[batch_idx])},"
-            + f" indexing {data_idx[torch.where(data_idx >= self._batch_sizes[batch_idx])]}"
-            + f" of size {self._batch_sizes[batch_idx[torch.where(data_idx >= self._batch_sizes[batch_idx])]]}."
-        )
+        if DEBUG_CHECKS:
+            assert (data_idx < self._batch_sizes[batch_idx]).all(), (
+                f"Data index out of range at {torch.where(data_idx >= self._batch_sizes[batch_idx])},"
+                + f" indexing {data_idx[torch.where(data_idx >= self._batch_sizes[batch_idx])]}"
+                + f" of size {self._batch_sizes[batch_idx[torch.where(data_idx >= self._batch_sizes[batch_idx])]]}."
+            )
         start = self._batch_starts[batch_idx]
         return self._concatenated_tensor[start + data_idx]  # shape (len(batch_idx), *data_shape)
 
@@ -87,7 +92,8 @@ class ConcatBatchTensor:
             batch_idx = torch.tensor([batch_idx] * len(data_idx)).to(torch.int64).to(data.device)
         assert len(batch_idx) == len(data_idx), "Batch index and data index should have the same length."
         # batch_idx = batch_idx % len(self._batch_sizes)
-        assert (data_idx < self._batch_sizes[batch_idx]).all(), "Data index out of range."  # type: ignore
+        if DEBUG_CHECKS:
+            assert (data_idx < self._batch_sizes[batch_idx]).all(), "Data index out of range."  # type: ignore
         start = self._batch_starts[batch_idx]
         self._concatenated_tensor[start + data_idx] = data
 

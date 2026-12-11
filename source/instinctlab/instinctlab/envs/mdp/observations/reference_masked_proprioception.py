@@ -4,8 +4,6 @@ import torch
 from prettytable import PrettyTable
 from typing import TYPE_CHECKING, Sequence
 
-import omni.physics.tensors.impl.api as physx
-
 import isaaclab.utils.math as math_utils
 from isaaclab.envs.mdp import joint_pos, joint_pos_rel
 from isaaclab.managers import ManagerTermBase, ObservationTermCfg, SceneEntityCfg
@@ -16,7 +14,7 @@ if TYPE_CHECKING:
     from isaaclab.assets import Articulation
     from isaaclab.envs import ManagerBasedEnv
 
-    from instinctlab.motion_reference import MotionReferenceManager
+    from instinctlab.motion_reference.motion_reference_manager import MotionReferenceManagerBase
 
 
 def joint_pos_reference_masked(
@@ -30,7 +28,7 @@ def joint_pos_reference_masked(
     joint_pos_ = joint_pos(env, asset_cfg)
 
     # get the mask from the reference frame
-    motion_reference: MotionReferenceManager = env.scene[reference_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[reference_cfg.name]
     mask = motion_reference.reference_frame.joint_pos_mask[:, 0, asset_cfg.joint_ids]
 
     return joint_pos_ * mask
@@ -47,7 +45,7 @@ def joint_pos_rel_reference_masked(
     joint_pos_ = joint_pos_rel(env, asset_cfg)
 
     # get the mask from the reference frame
-    motion_reference: MotionReferenceManager = env.scene[reference_cfg.name]
+    motion_reference: MotionReferenceManagerBase = env.scene[reference_cfg.name]
     mask = motion_reference.reference_frame.joint_pos_mask[:, 0, asset_cfg.joint_ids]
 
     return joint_pos_ * mask
@@ -59,7 +57,7 @@ class link_pos_reference_masked(ManagerTermBase):
     def __init__(self, cfg: ObservationTermCfg, env: ManagerBasedEnv):
         super().__init__(cfg, env)
         self.reference_cfg: SceneEntityCfg = cfg.params.get("reference_cfg", SceneEntityCfg("motion_reference"))
-        self.motion_reference: MotionReferenceManager = env.scene[self.reference_cfg.name]
+        self.motion_reference: MotionReferenceManagerBase = env.scene[self.reference_cfg.name]
         self.asset_cfg: SceneEntityCfg = cfg.params.get("asset_cfg", SceneEntityCfg("robot"))
         self.asset: Articulation = env.scene[self.asset_cfg.name]
 
@@ -90,13 +88,13 @@ class link_pos_reference_masked(ManagerTermBase):
             (num_envs, num_links, 3)
         """
         # obtain the link position w.r.t the robot base
-        link_pos_w = self.asset.data.body_link_pos_w[:, self.asset_cfg.body_ids]
+        link_pos_w = self.asset.data.body_link_pos_w.torch[:, self.asset_cfg.body_ids]
         if in_base_frame:
             link_pos = math_utils.transform_points(
                 link_pos_w,
                 *math_utils.subtract_frame_transforms(
-                    self.asset.data.root_link_pos_w,
-                    self.asset.data.root_link_quat_w,
+                    self.asset.data.root_link_pos_w.torch,
+                    self.asset.data.root_link_quat_w.torch,
                 ),
             )
         else:

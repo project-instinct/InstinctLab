@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import os
 import torch
-from typing import TYPE_CHECKING, Sequence, cast
+from typing import TYPE_CHECKING, cast
 
 import isaaclab.utils.math as math_utils
 
@@ -46,14 +46,15 @@ class OmomoMotion(AmassMotion):
         )
         joint_pos = torch.as_tensor(raw_data["joint_pos"], device=self.buffer_device, dtype=torch.float)
         root_trans = torch.as_tensor(raw_data["base_pos_w"], device=self.buffer_device, dtype=torch.float)
-        root_quat = torch.as_tensor(raw_data["base_quat_w"], device=self.buffer_device, dtype=torch.float)
+        root_quat_wxyz = torch.as_tensor(raw_data["base_quat_w"], device=self.buffer_device, dtype=torch.float)
+        root_quat = math_utils.convert_quat(root_quat_wxyz, to="xyzw")
 
         # Retargeting joints
         retargetted_joints_to_output_joints_ids = [joint_names.index(j_name) for j_name in self.isaac_joint_names]
         joint_pos = joint_pos[:, retargetted_joints_to_output_joints_ids]
 
         # --- Object Data Processing ---
-        # Retargeted files always contain object_pos_w (T, 3) and object_quat_w (T, 4) wxyz.
+        # Retargeted NPZ files store object_quat_w as WXYZ. Convert at this file boundary.
         # Extract object name from filename: subXX_OBJECTNAME_XXX_retargeted.npz
         filename = os.path.basename(filepath)
         parts = filename.split("_")
@@ -65,9 +66,8 @@ class OmomoMotion(AmassMotion):
             raw_data["object_pos_w"], device=self.buffer_device, dtype=torch.float
         ).unsqueeze(1)
         # (T, 4) -> (T, 1, 4)
-        object_quat_w = torch.as_tensor(
-            raw_data["object_quat_w"], device=self.buffer_device, dtype=torch.float
-        ).unsqueeze(1)
+        object_quat_wxyz = torch.as_tensor(raw_data["object_quat_w"], device=self.buffer_device, dtype=torch.float)
+        object_quat_w = math_utils.convert_quat(object_quat_wxyz, to="xyzw").unsqueeze(1)
 
         object_validity = torch.ones((object_pos_w.shape[0], 1), device=self.buffer_device, dtype=torch.bool)
 
@@ -231,7 +231,7 @@ class OmomoMotion(AmassMotion):
 
         self._all_motion_sequences = HoiMotionSequence.make_emtpy_concat_batch(
             buffer_lengths=[int(motion.buffer_length) for motion in all_motion_sequences],
-            num_joints=self.articulation_view.max_dofs,
+            num_joints=self.articulation_access.max_dofs,
             num_links=self.num_link_to_ref,
             num_objects=max_num_objects,
             device=self.buffer_device,
@@ -259,7 +259,7 @@ class OmomoMotion(AmassMotion):
                                 dtype=data.dtype,
                             )
                             if "quat" in attr:
-                                padding[..., 0] = 1.0  # Identity quaternion
+                                padding[..., 3] = 1.0
                         data = torch.cat([data, padding], dim=1)
 
                 getattr(self._all_motion_sequences, attr)[i, : motion.buffer_length] = data
@@ -269,7 +269,7 @@ class OmomoMotion(AmassMotion):
 
     def fill_init_reference_state(
         self,
-        env_ids: Sequence[int] | torch.Tensor,
+        env_ids: torch.Tensor,
         env_origins: torch.Tensor,
         state_buffer: HoiMotionReferenceState,
     ) -> None:
@@ -287,6 +287,8 @@ class OmomoMotion(AmassMotion):
         frame_selection = torch.floor(
             self._motion_buffer_start_time_s[assigned_ids] * self._all_motion_sequences.framerate[motion_ids]
         ).to(torch.long)
+        max_frames = self._all_motion_sequences.buffer_length[motion_ids] - 1
+        frame_selection = torch.clamp(frame_selection, torch.zeros_like(max_frames), max_frames)
 
         target_obj_idxs = self._resolve_object_indices(state_buffer.scene_object_names, motion_ids)
 
@@ -303,20 +305,19 @@ class OmomoMotion(AmassMotion):
         # Reset all object slots for these envs
         state_buffer.object_pos_w[env_ids] = 0.0
         state_buffer.object_quat_w[env_ids] = 0.0
-        state_buffer.object_quat_w[env_ids, :, 0] = 1.0
+        state_buffer.object_quat_w[env_ids, :, 3] = 1.0
         state_buffer.object_lin_vel_w[env_ids] = 0.0
         state_buffer.object_ang_vel_w[env_ids] = 0.0
         state_buffer.object_validity[env_ids] = False
 
         # Scatter into the correct object slot per env
-        env_ids_dev = env_ids if isinstance(env_ids, torch.Tensor) else torch.tensor(env_ids, device=self.output_device)
         target_obj_idxs_dev = target_obj_idxs.to(self.output_device)
 
         valid_mask = target_obj_idxs_dev != -1
         if not valid_mask.any():
             return
 
-        v_env = env_ids_dev[valid_mask]
+        v_env = env_ids[valid_mask]
         v_obj = target_obj_idxs_dev[valid_mask]
         v_src = valid_mask.to(object_pos_w.device)
 
@@ -328,7 +329,7 @@ class OmomoMotion(AmassMotion):
 
     def fill_motion_data(
         self,
-        env_ids: Sequence[int] | torch.Tensor,
+        env_ids: torch.Tensor,
         sample_timestamp: torch.Tensor,
         env_origins: torch.Tensor,
         data_buffer: HoiMotionReferenceData,
@@ -363,14 +364,13 @@ class OmomoMotion(AmassMotion):
 
         target_obj_idxs = self._resolve_object_indices(data_buffer.scene_object_names, motion_ids)
 
-        env_ids_dev = env_ids if isinstance(env_ids, torch.Tensor) else torch.tensor(env_ids, device=self.output_device)
         target_obj_idxs_dev = target_obj_idxs.to(self.output_device)
 
         valid_mask = target_obj_idxs_dev != -1
         if not valid_mask.any():
             return
 
-        v_env = env_ids_dev[valid_mask]
+        v_env = env_ids[valid_mask]
         v_obj = target_obj_idxs_dev[valid_mask]
 
         # Invalidate object slots that this motion buffer does not provide data for

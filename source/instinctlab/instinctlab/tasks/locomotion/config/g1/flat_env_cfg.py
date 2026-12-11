@@ -1,9 +1,13 @@
 import math
 from dataclasses import MISSING
 
+from isaaclab_newton.sim.schemas import NewtonMaterialPropertiesCfg
+from isaaclab_physx.physics import PhysxCfg
+from isaaclab_visualizers.kit import KitBackendCfg
+
 import isaaclab.sim as sim_utils
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg
-from isaaclab.envs import ManagerBasedRLEnvCfg, ViewerCfg, mdp
+from isaaclab.envs import mdp
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as Event
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
@@ -14,13 +18,24 @@ from isaaclab.managers import TerminationTermCfg as DoneTerm
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.terrains import TerrainImporterCfg
-from isaaclab.utils import configclass
 from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
-from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
+from isaaclab.utils.configclass import configclass
+from isaaclab.utils.noise import UniformNoiseCfg as Unoise
+from isaaclab.visualizers import VisualizerCfg, WindowCfg
 
 import instinctlab.envs.mdp as instinct_mdp
 import instinctlab.tasks.locomotion.mdp as locomotion_mdp
-from instinctlab.assets.unitree_g1 import G1_29DOF_TORSOBASE_POPSICLE_CFG, beyondmimic_action_scale
+from instinctlab.assets.unitree_g1 import (
+    G1_29DOF_POLICY_JOINT_ORDER_V1,
+    G1_29DOF_TORSOBASE_POPSICLE_CFG,
+    beyondmimic_action_scale,
+    beyondmimic_g1_29dof_actuators,
+)
+from instinctlab.envs.manager_based_rl_env_cfg import InstinctLabRLEnvCfg
+from instinctlab.monitors import MonitorTermCfg
+from instinctlab.tasks.utils.backends import backend_preset, backend_viewers, physics_preset
+from instinctlab.tasks.utils.newton import newton_physics_cfg
+from instinctlab.utils.config import set_cfg_joint_order
 
 G1_CFG = G1_29DOF_TORSOBASE_POPSICLE_CFG
 
@@ -36,15 +51,21 @@ class G1FlatSceneCfg(InteractiveSceneCfg):
         prim_path="/World/ground",
         terrain_type="plane",
         collision_group=-1,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
-            friction_combine_mode="multiply",
-            restitution_combine_mode="multiply",
-            static_friction=1.0,
-            dynamic_friction=1.0,
+        physics_material=backend_preset(
+            sim_utils.PhysxRigidBodyMaterialCfg(
+                friction_combine_mode="multiply",
+                restitution_combine_mode="multiply",
+                static_friction=1.0,
+                dynamic_friction=1.0,
+            ),
+            newton=NewtonMaterialPropertiesCfg(static_friction=1.0, dynamic_friction=1.0),
         ),
         debug_vis=False,
     )
-    robot = G1_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot")
+    robot = G1_CFG.replace(
+        prim_path="{ENV_REGEX_NS}/Robot",
+        actuators=backend_preset(G1_CFG.actuators, newton=beyondmimic_g1_29dof_actuators),
+    )
     contact_forces = ContactSensorCfg(prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True)
     sky_light = AssetBaseCfg(
         prim_path="/World/skyLight",
@@ -331,7 +352,15 @@ class G1FlatCurriculumCfg:
 
 @configclass
 class G1FlatMonitorCfg:
-    pass
+    actuator = MonitorTermCfg(
+        func="instinctlab.monitors.monitors:ActuatorMonitorTerm",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", joint_names=".*"),
+            "torque_plot_scale": 1.0,
+            "joint_vel_plot_scale": 1.0e-1,
+            "joint_power_plot_scale": 1.0e-1,
+        },
+    )
 
 
 # ============================================================================
@@ -340,7 +369,7 @@ class G1FlatMonitorCfg:
 
 
 @configclass
-class G1FlatEnvCfg(ManagerBasedRLEnvCfg):
+class G1FlatEnvCfg(InstinctLabRLEnvCfg):
     scene: G1FlatSceneCfg = G1FlatSceneCfg(num_envs=4096, env_spacing=2.5)
     actions: G1FlatActionsCfg = G1FlatActionsCfg()
     commands: G1FlatCommandsCfg = G1FlatCommandsCfg()
@@ -350,15 +379,39 @@ class G1FlatEnvCfg(ManagerBasedRLEnvCfg):
     monitors: G1FlatMonitorCfg = G1FlatMonitorCfg()
     events: G1FlatEventsCfg = G1FlatEventsCfg()
     curriculum: G1FlatCurriculumCfg = G1FlatCurriculumCfg()
-    viewer: ViewerCfg = ViewerCfg(
-        eye=(2.0, 2.0, 0.5), lookat=(0.0, 0.0, 0.0), origin_type="asset_root", asset_name="robot"
-    )
 
     def __post_init__(self):
+        self.sim.visualizer_cfgs = backend_viewers(
+            VisualizerCfg(
+                backend=KitBackendCfg(origin_type="asset", origin_track_path="robot"),
+                eye=(2.0, 2.0, 0.5),
+                lookat=(0.0, 0.0, 0.0),
+                window=WindowCfg(size=(1280, 720)),
+            )
+        )
+        joint_order = list(G1_29DOF_POLICY_JOINT_ORDER_V1)
+        set_cfg_joint_order(self.actions.joint_pos, joint_order)
+        self.observations.policy.joint_pos.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.policy.joint_vel.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.critic.joint_pos.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+        self.observations.critic.joint_vel.params["asset_cfg"] = set_cfg_joint_order(
+            SceneEntityCfg("robot"), joint_order
+        )
+
         self.decimation = 4
         self.episode_length_s = 20.0
         self.sim.dt = 0.005
         self.sim.render_interval = self.decimation
+        self.sim.physics = physics_preset(
+            PhysxCfg(),
+            newton=newton_physics_cfg(njmax=112, nconmax=28, margin=0.0, gap=0.01, use_mujoco_contacts=True),
+        )
         if self.scene.contact_forces is not None:
             self.scene.contact_forces.update_period = self.sim.dt
         self.actions.joint_pos.scale = beyondmimic_action_scale

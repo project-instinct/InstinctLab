@@ -14,24 +14,17 @@ from isaaclab.managers import TerminationTermCfg as DoneTermCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg, RayCasterCfg, patterns
 from isaaclab.terrains import FlatPatchSamplingCfg
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
 from isaaclab.utils.noise import UniformNoiseCfg
 
 import instinctlab.envs.mdp as instinct_mdp
 from instinctlab.envs.manager_based_rl_env_cfg import InstinctLabRLEnvCfg
 from instinctlab.managers import MultiRewardCfg
-from instinctlab.monitors import (
-    MonitorTermCfg,
-    MotionReferenceMonitorTerm,
-    ShadowingJointPosMonitorTerm,
-    ShadowingJointVelMonitorTerm,
-    ShadowingLinkPosMonitorTerm,
-    ShadowingPositionMonitorTerm,
-    ShadowingRotationMonitorTerm,
-)
+from instinctlab.monitors import MonitorTermCfg
 from instinctlab.motion_reference import MotionReferenceManagerCfg
 from instinctlab.sensors import GroupedRayCasterCfg, NoisyGroupedRayCasterCameraCfg
 from instinctlab.tasks.shadowing import mdp as shadowing_mdp
+from instinctlab.tasks.utils.backends import backend_preset, physics_preset
 from instinctlab.terrains.terrain_generator_cfg import FiledTerrainGeneratorCfg
 from instinctlab.terrains.terrain_importer_cfg import TerrainImporterCfg
 from instinctlab.terrains.trimesh import MotionMatchedTerrainCfg
@@ -59,8 +52,8 @@ class PerceptiveShadowingSceneCfg(InteractiveSceneCfg):
     # robots
     robot: ArticulationCfg = MISSING
 
-    # robot reference articulation
-    robot_reference: ArticulationCfg = None
+    # full-robot reference visualization, unmanaged by the scene articulation lifecycle
+    robot_reference: AssetBaseCfg | None = None
 
     # motion reference
     motion_reference: MotionReferenceManagerCfg = MISSING  # type: ignore
@@ -83,7 +76,7 @@ class PerceptiveShadowingSceneCfg(InteractiveSceneCfg):
                 ),
             },
         ),
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=sim_utils.PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -127,10 +120,10 @@ class PerceptiveShadowingSceneCfg(InteractiveSceneCfg):
                 0.46268178553 - 0.044 + 0.0042 * math.sin(math.radians(48)) + 0.016,
             ),
             rot=(
-                math.cos(math.radians(0.5) / 2) * math.cos(math.radians(48) / 2),
                 math.sin(math.radians(0.5) / 2),
                 math.sin(math.radians(48) / 2),
                 0.0,
+                math.cos(math.radians(0.5) / 2) * math.cos(math.radians(48) / 2),
             ),
             convention="world",
         ),
@@ -177,7 +170,10 @@ class PerceptiveShadowingSceneCfg(InteractiveSceneCfg):
         min_distance=0.05,
     )
     contact_forces = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True, force_threshold=10.0
+        prim_path="{ENV_REGEX_NS}/Robot/.*",
+        history_length=3,
+        track_air_time=True,
+        force_threshold=backend_preset(10.0, newton=None),
     )
 
     def __post_init__(self):
@@ -478,7 +474,7 @@ class EventsCfg:
         },
     )
     randomize_actuator_gains = EventTermCfg(
-        func=mdp.randomize_actuator_gains,
+        func=instinct_mdp.randomize_actuator_gains,
         mode="startup",
         params={
             "asset_cfg": SceneEntityCfg("robot", joint_names=".*"),
@@ -653,7 +649,7 @@ class TerminationsCfg:
 @configclass
 class MonitorCfg:
     dataset = MonitorTermCfg(
-        func=MotionReferenceMonitorTerm,
+        func="instinctlab.monitors.monitors:MotionReferenceMonitorTerm",
         params=dict(
             asset_cfg=SceneEntityCfg("motion_reference"),
             sample_stat_interval=500,
@@ -661,7 +657,7 @@ class MonitorCfg:
         ),
     )
     shadowing_position = MonitorTermCfg(
-        func=ShadowingPositionMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingPositionMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -670,7 +666,7 @@ class MonitorCfg:
         ),
     )
     shadowing_rotation = MonitorTermCfg(
-        func=ShadowingRotationMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingRotationMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -678,7 +674,7 @@ class MonitorCfg:
         ),
     )
     shadowing_joint_pos = MonitorTermCfg(
-        func=ShadowingJointPosMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingJointPosMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -686,7 +682,7 @@ class MonitorCfg:
         ),
     )
     shadowing_joint_vel = MonitorTermCfg(
-        func=ShadowingJointVelMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingJointVelMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -694,7 +690,7 @@ class MonitorCfg:
         ),
     )
     shadowing_link_pos_b = MonitorTermCfg(
-        func=ShadowingLinkPosMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingLinkPosMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -703,7 +699,7 @@ class MonitorCfg:
         ),
     )
     shadowing_link_pos_w = MonitorTermCfg(
-        func=ShadowingLinkPosMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingLinkPosMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -733,6 +729,16 @@ class PerceptiveShadowingEnvCfg(InstinctLabRLEnvCfg):
         self.sim.dt = 1.0 / 50.0 / self.decimation
         self.sim.render_interval = self.decimation
         self.sim.physics_material = self.scene.terrain.physics_material
-        self.sim.physx.gpu_max_rigid_patch_count = 10 * 2**15
-        self.sim.physx.gpu_max_rigid_contact_count = 2**27
-        self.sim.physx.gpu_collision_stack_size = 2**27
+        if self.sim.physics is None:
+            from isaaclab_physx.physics import PhysxCfg
+
+            from instinctlab.tasks.utils.newton import newton_physics_cfg
+
+            self.sim.physics = physics_preset(
+                PhysxCfg(
+                    gpu_max_rigid_patch_count=10 * 2**15,
+                    gpu_max_rigid_contact_count=2**27,
+                    gpu_collision_stack_size=2**27,
+                ),
+                newton=newton_physics_cfg(nconmax=128),
+            )

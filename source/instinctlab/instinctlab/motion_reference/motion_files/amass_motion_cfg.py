@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import MISSING
 from typing import TYPE_CHECKING, Literal, Sequence
 
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -19,10 +19,14 @@ from .amass_motion import AmassMotion
 class AmassMotionCfg(MotionBufferCfg):
     """Configuration for the AMAS formatted motion data"""
 
-    class_type: type = AmassMotion
+    class_type: type | str = "{DIR}.amass_motion:AmassMotion"
 
     path: str = MISSING  # type: ignore
-    """ the path to the motion dataset """
+    """ the path to the motion dataset.
+    A leading `~` is expanded when the file list is built (not in `__post_init__`), so CLI overrides resolve.
+    `filtered_motion_selection_filepath` is expanded the same way, and its entries plus `subset_selection` are
+    relative to `path`.
+    """
 
     supported_file_endings: Sequence[str] = [
         "poses.npz",

@@ -12,23 +12,16 @@ from isaaclab.managers import TerminationTermCfg as DoneTermCfg
 from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.terrains import TerrainImporterCfg
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
 from isaaclab.utils.noise import UniformNoiseCfg
 
 import instinctlab.envs.mdp as instinct_mdp
 import instinctlab.tasks.shadowing.mdp as shadowing_mdp
 from instinctlab.envs.manager_based_rl_env_cfg import InstinctLabRLEnvCfg
 from instinctlab.managers import MultiRewardCfg
-from instinctlab.monitors import (
-    MonitorTermCfg,
-    MotionReferenceMonitorTerm,
-    ShadowingJointPosMonitorTerm,
-    ShadowingJointVelMonitorTerm,
-    ShadowingLinkPosMonitorTerm,
-    ShadowingPositionMonitorTerm,
-    ShadowingRotationMonitorTerm,
-)
+from instinctlab.monitors import MonitorTermCfg
 from instinctlab.motion_reference import MotionReferenceManagerCfg
+from instinctlab.tasks.utils.backends import backend_preset, physics_preset
 
 
 @configclass
@@ -40,8 +33,8 @@ class BeyondMimicSceneCfg(InteractiveSceneCfg):
     # robots
     robot: ArticulationCfg = MISSING
 
-    # robot reference articulation
-    robot_reference: ArticulationCfg = None
+    # full-robot reference visualization, unmanaged by the scene articulation lifecycle
+    robot_reference: AssetBaseCfg | None = None
 
     # motion reference
     motion_reference: MotionReferenceManagerCfg = MISSING  # type: ignore
@@ -51,7 +44,7 @@ class BeyondMimicSceneCfg(InteractiveSceneCfg):
         prim_path="/World/ground",
         terrain_type="plane",
         terrain_generator=None,
-        physics_material=sim_utils.RigidBodyMaterialCfg(
+        physics_material=sim_utils.PhysxRigidBodyMaterialCfg(
             friction_combine_mode="multiply",
             restitution_combine_mode="multiply",
             static_friction=1.0,
@@ -73,7 +66,10 @@ class BeyondMimicSceneCfg(InteractiveSceneCfg):
         spawn=sim_utils.DomeLightCfg(color=(0.13, 0.13, 0.13), intensity=1000.0),
     )
     contact_forces = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/.*", history_length=3, track_air_time=True, force_threshold=10.0
+        prim_path="{ENV_REGEX_NS}/Robot/.*",
+        history_length=3,
+        track_air_time=True,
+        force_threshold=backend_preset(10.0, newton=None),
     )
 
     def __post_init__(self):
@@ -493,7 +489,7 @@ class BeyondMimicMonitorCfg:
     """BeyondMimic monitor configuration."""
 
     dataset = MonitorTermCfg(
-        func=MotionReferenceMonitorTerm,
+        func="instinctlab.monitors.monitors:MotionReferenceMonitorTerm",
         params=dict(
             asset_cfg=SceneEntityCfg("motion_reference"),
             sample_stat_interval=500,
@@ -501,7 +497,7 @@ class BeyondMimicMonitorCfg:
         ),
     )
     shadowing_position = MonitorTermCfg(
-        func=ShadowingPositionMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingPositionMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -510,7 +506,7 @@ class BeyondMimicMonitorCfg:
         ),
     )
     shadowing_rotation = MonitorTermCfg(
-        func=ShadowingRotationMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingRotationMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -518,7 +514,7 @@ class BeyondMimicMonitorCfg:
         ),
     )
     shadowing_joint_pos = MonitorTermCfg(
-        func=ShadowingJointPosMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingJointPosMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -526,7 +522,7 @@ class BeyondMimicMonitorCfg:
         ),
     )
     shadowing_joint_vel = MonitorTermCfg(
-        func=ShadowingJointVelMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingJointVelMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -534,7 +530,7 @@ class BeyondMimicMonitorCfg:
         ),
     )
     shadowing_link_pos = MonitorTermCfg(
-        func=ShadowingLinkPosMonitorTerm,
+        func="instinctlab.monitors.monitors:ShadowingLinkPosMonitorTerm",
         params=dict(
             robot_cfg=SceneEntityCfg("robot"),
             motion_reference_cfg=SceneEntityCfg("motion_reference"),
@@ -566,6 +562,14 @@ class BeyondMimicEnvCfg(InstinctLabRLEnvCfg):
         self.sim.dt = 1.0 / 50.0 / self.decimation
         self.sim.render_interval = self.decimation
         self.sim.physics_material = self.scene.terrain.physics_material
-        self.sim.physx.gpu_max_rigid_patch_count = 10 * 2**15
+        if self.sim.physics is None:
+            from isaaclab_physx.physics import PhysxCfg
+
+            from instinctlab.tasks.utils.newton import newton_physics_cfg
+
+            self.sim.physics = physics_preset(
+                PhysxCfg(gpu_max_rigid_patch_count=10 * 2**15),
+                newton=newton_physics_cfg(njmax=224, nconmax=56, margin=0.0, gap=0.01),
+            )
 
         self.run_name = "BeyondMimic"

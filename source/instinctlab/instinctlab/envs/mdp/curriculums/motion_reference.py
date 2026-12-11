@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import torch
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING
 
 import warp as wp
 
@@ -12,9 +12,9 @@ from instinctlab.utils.torch import ConcatBatchTensor
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
     from isaaclab.managers import CurriculumTermCfg
-    from isaaclab.motion_reference.motion_files.amass_motion import AmassMotion
 
-    from instinctlab.motion_reference import MotionReferenceManager
+    from instinctlab.motion_reference.motion_files.amass_motion import AmassMotion
+    from instinctlab.motion_reference.motion_reference_manager import MotionReferenceManagerBase
 
 
 class BeyondMimicAdaptiveWeighting(ManagerTermBase):
@@ -33,7 +33,9 @@ class BeyondMimicAdaptiveWeighting(ManagerTermBase):
         self.adaptive_alpha = cfg.params.get("adaptive_alpha", 0.001)
         self.adaptive_lambda = cfg.params.get("adaptive_lambda", 0.8)
 
-        self.motion_reference: MotionReferenceManager = env.scene[cfg.params.get("reference_name", "motion_reference")]
+        self.motion_reference: MotionReferenceManagerBase = env.scene[
+            cfg.params.get("reference_name", "motion_reference")
+        ]
 
         # NOTE: For simplicity, only support one motion buffer for now.
         assert len(self.motion_reference.motion_buffers.keys()) == 1, "Only support one motion buffer for now."
@@ -68,12 +70,14 @@ class BeyondMimicAdaptiveWeighting(ManagerTermBase):
     def __call__(
         self,
         env: ManagerBasedRLEnv,
-        env_ids: Sequence[int],
+        env_ids: torch.Tensor | slice,
         adaptive_uniform_ratio: float = 0.1,
         adaptive_kernel_size: int = 3,
         adaptive_alpha: float = 0.001,
         adaptive_lambda: float = 0.8,
     ) -> dict[str, float] | None:
+        if isinstance(env_ids, slice):
+            env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
         if len(env_ids) == 0:
             raise ValueError("No env_ids")
 
@@ -98,6 +102,7 @@ class BeyondMimicAdaptiveWeighting(ManagerTermBase):
             ],
             device=self.device,
         )
+        wp.synchronize_device(self.device)
 
         repeat_sums = torch.repeat_interleave(motion_sums, self.motion_bin_nums)
         new_prob_concat /= repeat_sums.clamp(min=1e-10)  # Avoid division by zero
@@ -186,6 +191,7 @@ class BeyondMimicAdaptiveWeighting(ManagerTermBase):
             ],
             device=self.device,
         )
+        wp.synchronize_device(self.device)
 
         return new_prob_concat
 
@@ -198,12 +204,14 @@ class BeyondConcatMotionAdaptiveWeighting(BeyondMimicAdaptiveWeighting):
     def __call__(
         self,
         env: ManagerBasedRLEnv,
-        env_ids: Sequence[int],
+        env_ids: torch.Tensor | slice,
         adaptive_uniform_ratio: float = 0.1,
         adaptive_kernel_size: int = 3,
         adaptive_alpha: float = 0.001,
         adaptive_lambda: float = 0.8,
     ) -> dict[str, float] | None:
+        if isinstance(env_ids, slice):
+            env_ids = torch.arange(env.num_envs, device=env.device)[env_ids]
         self._update_current_motion_bin_fail_counter(env_ids)
 
         # Compute the new motion bin probability

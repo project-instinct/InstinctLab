@@ -168,6 +168,11 @@ class InstinctRlVecEnvWrapper(VecEnv):
         # move extra observations to the extras dict
 
         extras["observations"] = obs_pack
+        # With ``compute_final_obs`` the env also reports the observations of finished episodes from
+        # before their reset. Popped so a step without resets cannot leave a stale one behind.
+        final_obs = extras.pop("final_obs", None)
+        if final_obs is not None:
+            extras["final_observations"] = self._flatten_all_obs_groups(final_obs)
         # move time out information to the extras dict
         # this is only needed for infinite horizon tasks
         if not self.unwrapped.cfg.is_finite_horizon:
@@ -190,6 +195,14 @@ class InstinctRlVecEnvWrapper(VecEnv):
     """
     Operations -- Instinct-RL
     """
+
+    def set_training_iteration(self, iteration: int) -> None:
+        """Called by the runner at the start of every training iteration."""
+        self.unwrapped.training_iteration = int(iteration)
+
+    def set_policy_feedback(self, feedback: dict[str, torch.Tensor]) -> None:
+        """Called by the runner before each step with the algorithm's feedback (e.g. a planner's targets)."""
+        self.unwrapped.policy_feedback = feedback
 
     def get_obs_segments(self, group_name: str = "policy"):
         obs_term_names = self.unwrapped.observation_manager.active_terms[group_name]

@@ -4,10 +4,13 @@ import csv
 import os
 import torch
 from torch.distributions import Multinomial
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING
+
+import warp as wp
 
 import isaaclab.utils.math as math_utils
 from isaaclab.managers import SceneEntityCfg
+from isaaclab.sim.utils import path_expr_to_glob
 
 from instinctlab.motion_reference.utils import (
     get_base_position_distance,
@@ -18,7 +21,8 @@ from instinctlab.motion_reference.utils import (
     get_link_position_distance,
     matching_reference_timing,
 )
-from instinctlab.utils.prims import get_articulation_view
+from instinctlab.utils.backend_dispatch import active_physics_backend
+from instinctlab.utils.prims import resolve_articulation_root_expression
 
 from .monitor_manager import MonitorSensor, MonitorTerm
 
@@ -26,7 +30,7 @@ if TYPE_CHECKING:
     from isaaclab.assets import Articulation
     from isaaclab.envs import ManagerBasedRLEnv
 
-    from instinctlab.motion_reference import MotionReferenceManager
+    from instinctlab.motion_reference.motion_reference_manager import MotionReferenceManagerBase
 
     from .monitor_cfg import MonitorTermCfg, TorqueMonitorSensorCfg
 
@@ -52,10 +56,12 @@ class TorqueMonitorSensor(MonitorSensor):
     Operations
     """
 
-    def reset(self, env_ids: Sequence[int] | None = None):
+    def reset(self, env_ids: torch.Tensor | slice | None = None, env_mask: wp.array | None = None):
         # self._torque_buffer[env_ids] = 0.0
-        self._step_idx[env_ids] = 0
-        super().reset(env_ids)
+        resolved_mask = self._resolve_indices_and_mask(env_ids, env_mask)
+        resolved_ids = wp.to_torch(resolved_mask).nonzero(as_tuple=False).squeeze(-1)
+        self._step_idx[resolved_ids] = 0
+        super().reset(env_mask=resolved_mask)
 
     def update(self, dt: float, force_recompute: bool = False):
         self._step_idx += 1
@@ -77,8 +83,16 @@ class TorqueMonitorSensor(MonitorSensor):
 
     def _initialize_impl(self):
         super()._initialize_impl()
+        backend = active_physics_backend()
+        if backend != "physx":
+            raise NotImplementedError(
+                f"TorqueMonitorSensor needs PhysX tensor views; the '{backend}' backend has none."
+            )
         # set access to the articulation we want to monitor
-        self._view = get_articulation_view(self.cfg.prim_path, self._physics_sim_view)
+        root_expr = resolve_articulation_root_expression(self.cfg.prim_path)
+        self._view = self._physics_sim_view.create_articulation_view(path_expr_to_glob(root_expr))
+        if self._view._backend is None:
+            raise RuntimeError(f"Failed to create a PhysX articulation view at: {root_expr}")
         # set the buffer
         self._torque_buffer = torch.zeros(
             self._view.count, self.cfg.history_length, self._view.max_dofs, dtype=torch.float32, device=self.device
@@ -86,8 +100,10 @@ class TorqueMonitorSensor(MonitorSensor):
         # set the buffer index
         self._step_idx = torch.zeros(self._view.count, dtype=torch.int32, device=self.device)
 
-    def _update_buffers_impl(self, env_ids):
-        self._torque_buffer[:, self._step_idx] = self._view.get_dof_actuation_forces()  # type: ignore
+    def _update_buffers_impl(self, env_mask: wp.array):
+        env_ids = wp.to_torch(env_mask).nonzero(as_tuple=False).squeeze(-1)
+        torques = wp.to_torch(self._view.get_dof_actuation_forces())
+        self._torque_buffer[env_ids, self._step_idx[env_ids]] = torques[env_ids]
 
     def _invalidate_initialize_callback(self, event):
         super()._invalidate_initialize_callback(event)
@@ -116,42 +132,52 @@ class JointStatMonitorTerm(MonitorTerm):
 
     def update(self, dt: float):
         asset = self._env.scene[self.cfg.params["asset_cfg"].name]
-        self._computed_torque_max[:] = (
-            torch.abs(asset.data.computed_torque[:, self.cfg.params["asset_cfg"].joint_ids]).max(dim=-1).values
+        # NOTE: the *_max buffers accumulate a running maximum within each episode (zeroed in
+        # reset_idx). Do not overwrite them with the per-step value, otherwise transient spikes
+        # that settle before the last step of a logging interval become invisible in the logs.
+        self._computed_torque_max[:] = torch.maximum(
+            self._computed_torque_max,
+            torch.abs(asset.data.computed_torque.torch[:, self.cfg.params["asset_cfg"].joint_ids]).max(dim=-1).values,
         )
         self._joint_acc[:] = (
-            torch.abs(asset.data.joint_vel[:, self.cfg.params["asset_cfg"].joint_ids] - self._last_joint_vel).mean(
-                dim=-1
-            )
+            torch.abs(
+                asset.data.joint_vel.torch[:, self.cfg.params["asset_cfg"].joint_ids] - self._last_joint_vel
+            ).mean(dim=-1)
             / dt
         )
-        self._joint_acc_max[:] = (
-            torch.abs(asset.data.joint_vel[:, self.cfg.params["asset_cfg"].joint_ids] - self._last_joint_vel)
+        self._joint_acc_max[:] = torch.maximum(
+            self._joint_acc_max,
+            torch.abs(asset.data.joint_vel.torch[:, self.cfg.params["asset_cfg"].joint_ids] - self._last_joint_vel)
             .max(dim=-1)
             .values
-            / dt
+            / dt,
         )
-        self._joint_vel[:] = torch.abs(asset.data.joint_vel[:, self.cfg.params["asset_cfg"].joint_ids]).mean(dim=-1)
-        self._joint_vel_max[:] = (
-            torch.abs(asset.data.joint_vel[:, self.cfg.params["asset_cfg"].joint_ids]).max(dim=-1).values
+        self._joint_vel[:] = torch.abs(asset.data.joint_vel.torch[:, self.cfg.params["asset_cfg"].joint_ids]).mean(
+            dim=-1
+        )
+        self._joint_vel_max[:] = torch.maximum(
+            self._joint_vel_max,
+            torch.abs(asset.data.joint_vel.torch[:, self.cfg.params["asset_cfg"].joint_ids]).max(dim=-1).values,
         )
         self._joint_pos[:] = torch.abs(
-            asset.data.joint_pos[:, self.cfg.params["asset_cfg"].joint_ids]
-            - asset.data.default_joint_pos[:, self.cfg.params["asset_cfg"].joint_ids]
+            asset.data.joint_pos.torch[:, self.cfg.params["asset_cfg"].joint_ids]
+            - asset.data.default_joint_pos.torch[:, self.cfg.params["asset_cfg"].joint_ids]
         ).mean(dim=-1)
         self._action_rate[:] = torch.abs(self._env.action_manager.action - self._env.action_manager.prev_action).mean(
             dim=-1
         )
         action_diff = torch.abs(self._env.action_manager.action - self._env.action_manager.prev_action)
         try:
-            self._action_rate_max[:] = action_diff[:, self.cfg.params["asset_cfg"].joint_ids].max(dim=-1).values
+            self._action_rate_max[:] = torch.maximum(
+                self._action_rate_max, action_diff[:, self.cfg.params["asset_cfg"].joint_ids].max(dim=-1).values
+            )
         except IndexError:
             # If the action is not a joint action, we just count all actions
-            self._action_rate_max[:] = action_diff.max(dim=-1).values
+            self._action_rate_max[:] = torch.maximum(self._action_rate_max, action_diff.max(dim=-1).values)
 
-        self._last_joint_vel = asset.data.joint_vel[:, self.cfg.params["asset_cfg"].joint_ids].detach().clone()
+        self._last_joint_vel = asset.data.joint_vel.torch[:, self.cfg.params["asset_cfg"].joint_ids].detach().clone()
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         """Nothing to do here."""
         self._joint_acc_max[env_ids] = 0.0
         self._joint_vel_max[env_ids] = 0.0
@@ -221,14 +247,14 @@ class ActuatorMonitorTerm(MonitorTerm):
 
     def update(self, dt: float):
         """Update the monitor term."""
-        self._joint_pos_cmd[:] = self.asset.data.joint_pos_target[:, self.asset_joint_ids].mean(dim=-1)
-        self._applied_torque[:] = self.asset.data.applied_torque[:, self.asset_joint_ids].mean(dim=-1)
-        self._computed_torque[:] = self.asset.data.computed_torque[:, self.asset_joint_ids].mean(dim=-1)
-        self._joint_pos_skeleton[:] = self.asset.data.joint_pos[:, self.asset_joint_ids].mean(dim=-1)
-        self._joint_vel[:] = self.asset.data.joint_vel[:, self.asset_joint_ids].mean(dim=-1)
+        self._joint_pos_cmd[:] = self.asset.data.joint_pos_target.torch[:, self.asset_joint_ids].mean(dim=-1)
+        self._applied_torque[:] = self.asset.data.applied_torque.torch[:, self.asset_joint_ids].mean(dim=-1)
+        self._computed_torque[:] = self.asset.data.computed_torque.torch[:, self.asset_joint_ids].mean(dim=-1)
+        self._joint_pos_skeleton[:] = self.asset.data.joint_pos.torch[:, self.asset_joint_ids].mean(dim=-1)
+        self._joint_vel[:] = self.asset.data.joint_vel.torch[:, self.asset_joint_ids].mean(dim=-1)
         self._joint_power[:] = (self._applied_torque * self._joint_vel).mean(dim=-1)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         """Reset the monitor term for the given environment ids."""
         self._joint_pos_cmd[env_ids] = 0.0
         self._applied_torque[env_ids] = 0.0
@@ -265,7 +291,7 @@ class ContactForceMonitorTerm(MonitorTerm):
         self._force_max = torch.zeros(env.num_envs, dtype=torch.float32, device=self.device)
 
     def update(self, dt: float):
-        net_forces = self._contact_sensor.data.net_forces_w_history
+        net_forces = self._contact_sensor.data.net_forces_w_history.torch
         # net_forces shape: (num_envs, history_length, num_bodies, 3)
         force_norms = torch.norm(net_forces[:, :, self._body_ids], dim=-1)
         # max over history, then stats over selected bodies
@@ -273,7 +299,7 @@ class ContactForceMonitorTerm(MonitorTerm):
         self._force_mean[:] = force_norms_max_hist.mean(dim=-1)
         self._force_max[:] = force_norms_max_hist.max(dim=-1).values
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._force_mean[env_ids] = 0.0
         self._force_max[env_ids] = 0.0
 
@@ -306,26 +332,32 @@ class BodyStatMonitorTerm(MonitorTerm):
         asset = self._env.scene[self.cfg.params["asset_cfg"].name]
         self._body_acc[:] = (
             torch.norm(
-                asset.data.body_vel_w[:, self.cfg.params["asset_cfg"].body_ids] - self._last_body_vel, dim=-1
+                asset.data.body_vel_w.torch[:, self.cfg.params["asset_cfg"].body_ids] - self._last_body_vel, dim=-1
             ).mean(dim=-1)
             / dt
         )
-        self._body_acc_max[:] = (
-            torch.norm(asset.data.body_vel_w[:, self.cfg.params["asset_cfg"].body_ids] - self._last_body_vel, dim=-1)
+        self._body_acc_max[:] = torch.maximum(
+            self._body_acc_max,
+            torch.norm(
+                asset.data.body_vel_w.torch[:, self.cfg.params["asset_cfg"].body_ids] - self._last_body_vel, dim=-1
+            )
             .max(dim=-1)
             .values
-            / dt
+            / dt,
         )
-        self._body_vel[:] = torch.norm(asset.data.body_vel_w[:, self.cfg.params["asset_cfg"].body_ids], dim=-1).mean(
-            dim=-1
-        )
-        self._body_vel_max[:] = (
-            torch.norm(asset.data.body_vel_w[:, self.cfg.params["asset_cfg"].body_ids], dim=-1).max(dim=-1).values
+        self._body_vel[:] = torch.norm(
+            asset.data.body_vel_w.torch[:, self.cfg.params["asset_cfg"].body_ids], dim=-1
+        ).mean(dim=-1)
+        self._body_vel_max[:] = torch.maximum(
+            self._body_vel_max,
+            torch.norm(asset.data.body_vel_w.torch[:, self.cfg.params["asset_cfg"].body_ids], dim=-1)
+            .max(dim=-1)
+            .values,
         )
 
-        self._last_body_vel = asset.data.body_vel_w[:, self.cfg.params["asset_cfg"].body_ids].detach().clone()
+        self._last_body_vel = asset.data.body_vel_w.torch[:, self.cfg.params["asset_cfg"].body_ids].detach().clone()
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         """Nothing to do here."""
         self._body_acc_max[env_ids] = 0.0
         self._body_vel_max[env_ids] = 0.0
@@ -356,11 +388,12 @@ class MotionReferenceMonitorTerm(MonitorTerm):
         pass
 
     @torch.no_grad()
-    def reset_idx(self, env_ids: Sequence[int]):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         motion_reference = self._env.scene[self.cfg.params["asset_cfg"].name]
-        self.num_env_reset = len(env_ids)
+        selected_env_ids = torch.arange(self._env.num_envs, device=self.device)[env_ids]
+        self.num_env_reset = int(selected_env_ids.numel())
         self.num_motion_reference_exhausted = torch.sum(
-            torch.logical_not(motion_reference.data.validity[env_ids].any(dim=-1)).to(torch.int)
+            torch.logical_not(motion_reference.data.validity[selected_env_ids].any(dim=-1)).to(torch.int)
         )
 
     def get_log(self, is_episode=False) -> dict[str, float | torch.Tensor]:
@@ -448,7 +481,7 @@ class ShadowingPositionMonitorTerm(MonitorTerm):
 
         self._num_frames_should_reach += in_frame_mask.to(torch.int)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._episodic_base_pos_error = self._base_pos_error[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_base_pos_error_xy = self._base_pos_error_xy[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_base_pos_error_z = self._base_pos_error_z[env_ids] / self._num_frames_should_reach[env_ids]
@@ -520,7 +553,7 @@ class ShadowingRotationMonitorTerm(MonitorTerm):
 
         self._num_frames_should_reach += in_frame_mask.to(torch.int)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._episodic_base_rot_error = self._base_rot_error[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_base_rot_error_max = self._base_rot_error_max[env_ids].clone()
 
@@ -585,7 +618,7 @@ class ShadowingVelocityMonitorTerm(MonitorTerm):
 
         self._num_frames_should_reach += in_frame_mask.to(torch.int)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._episodic_base_vel_error = self._base_vel_error[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_base_vel_error_max = self._base_vel_error_max[env_ids].clone()
 
@@ -655,7 +688,7 @@ class ShadowingJointPosMonitorTerm(MonitorTerm):
 
         self._num_frames_should_reach += in_frame_mask.to(torch.int)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._episodic_joint_pos_error = self._joint_pos_error[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_joint_pos_error_max = self._joint_pos_error_max[env_ids].clone()
 
@@ -724,7 +757,7 @@ class ShadowingJointVelMonitorTerm(MonitorTerm):
         )
         self._num_frames_should_reach += in_frame_mask.to(torch.int)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._episodic_joint_vel_error = self._joint_vel_error[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_joint_vel_error_max = self._joint_vel_error_max[env_ids].clone()
 
@@ -795,7 +828,7 @@ class ShadowingLinkPosMonitorTerm(MonitorTerm):
         )
         self._num_frames_should_reach += in_frame_mask.to(torch.int)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._episodic_link_pos_error = self._link_pos_error[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_link_pos_error_max = self._link_pos_error_max[env_ids].clone()
 
@@ -822,7 +855,7 @@ class ShadowingProgressMonitorTerm(MonitorTerm):
 
     def __init__(self, cfg: MonitorTermCfg, env: ManagerBasedRLEnv):
         super().__init__(cfg, env)
-        self._motion_reference: MotionReferenceManager = self._env.scene[
+        self._motion_reference: MotionReferenceManagerBase = self._env.scene[
             self.cfg.params.get("reference_cfg", SceneEntityCfg("motion_reference")).name
         ]
         self._output_file: str = self.cfg.params.get("output_file", None)  # type: ignore
@@ -843,15 +876,15 @@ class ShadowingProgressMonitorTerm(MonitorTerm):
     Operations
     """
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         """Reset the success ratio for the given environment IDs."""
         if isinstance(env_ids, slice):
-            env_ids = list(range(self._env.num_envs))[env_ids]
+            env_ids = torch.arange(self._env.num_envs, device=self.device)[env_ids]
 
         total_system_steps = self._env.common_step_counter
         motion_identifiers = self._motion_reference.get_current_motion_identifiers(env_ids)
         self._sampled_motion_count = len(set(motion_identifiers))
-        self._sampled_motion_vs_len_envs = self._sampled_motion_count / len(env_ids)
+        self._sampled_motion_vs_len_envs = self._sampled_motion_count / int(env_ids.numel())
 
         progress = (self._env.episode_length_buf * self._env.step_dt)[
             env_ids
@@ -925,7 +958,7 @@ class ShadowingJointReferenceMonitorTerm(MonitorTerm):
                 "\033[93mWarning: ShadowingJointReferenceMonitorTerm is designed to work with a single environment."
                 " \033[0m"
             )
-        self._motion_reference: MotionReferenceManager = self._env.scene[
+        self._motion_reference: MotionReferenceManagerBase = self._env.scene[
             self.cfg.params.get("reference_cfg", SceneEntityCfg("motion_reference")).name
         ]
         self._reference_joint_ids = self.cfg.params["reference_cfg"].joint_ids
@@ -954,7 +987,7 @@ class ShadowingBasePosMonitorTerm(MonitorTerm):
         super().__init__(cfg, env)
         if not (self._env.num_envs == 1):
             print("\033[93mWarning: ShadowingBasePosMonitorTerm is designed to work with a single environment. \033[0m")
-        self._motion_reference: MotionReferenceManager = self._env.scene[
+        self._motion_reference: MotionReferenceManagerBase = self._env.scene[
             self.cfg.params.get("reference_cfg", SceneEntityCfg("motion_reference")).name
         ]
         self._robot: Articulation = self._env.scene[self.cfg.params.get("robot_cfg", SceneEntityCfg("robot")).name]
@@ -962,7 +995,7 @@ class ShadowingBasePosMonitorTerm(MonitorTerm):
         self._reference_base_pos = torch.zeros(self._env.num_envs, 3, dtype=torch.float32, device=self.device)
 
     def update(self, dt: float):
-        self._robot_base_pos[:] = self._robot.data.root_pos_w
+        self._robot_base_pos[:] = self._robot.data.root_pos_w.torch
         self._reference_base_pos[:] = self._motion_reference.reference_frame.base_pos_w[:, 0]
 
     def get_log(self, is_episode=False) -> dict[str, float | torch.Tensor]:
@@ -997,7 +1030,7 @@ class ShadowingGravityMonitorTerm(MonitorTerm):
     """
 
     def update(self, dt: float):
-        motion_reference: MotionReferenceManager = self._env.scene[self.cfg.params["motion_reference_cfg"].name]
+        motion_reference: MotionReferenceManagerBase = self._env.scene[self.cfg.params["motion_reference_cfg"].name]
 
         in_frame_mask = matching_reference_timing(
             self._env,
@@ -1008,12 +1041,12 @@ class ShadowingGravityMonitorTerm(MonitorTerm):
         )
 
         robot: Articulation = self._env.scene[self.cfg.params["robot_cfg"].name]
-        rot = robot.data.root_state_w[:, 3:7]
         ref_rot = motion_reference.data.base_quat_w
         ref_rot = ref_rot[motion_reference.ALL_INDICES, motion_reference.aiming_frame_idx]
 
-        pg = math_utils.quat_apply_inverse(rot, robot.data.GRAVITY_VEC_W)
-        ref_pg = math_utils.quat_apply_inverse(ref_rot, robot.data.GRAVITY_VEC_W)
+        gravity_dir_w = math_utils.normalize(robot.data.GRAVITY_VEC_W.torch, eps=1e-6)
+        pg = robot.data.projected_gravity_b.torch
+        ref_pg = math_utils.quat_apply_inverse(ref_rot, gravity_dir_w)
 
         if self.cfg.params.get("z_only", False):
             diff = (pg[:, 2] - ref_pg[:, 2]).abs()
@@ -1025,7 +1058,7 @@ class ShadowingGravityMonitorTerm(MonitorTerm):
         self._pg_diff_max = torch.maximum(self._pg_diff_max, diff * in_frame_mask)
         self._num_frames_should_reach += in_frame_mask.to(torch.int)
 
-    def reset_idx(self, env_ids: Sequence[int] | slice):
+    def reset_idx(self, env_ids: torch.Tensor | slice):
         self._episodic_pg_diff = self._pg_diff[env_ids] / self._num_frames_should_reach[env_ids]
         self._episodic_pg_diff_max = self._pg_diff_max[env_ids].clone()
 
@@ -1045,3 +1078,24 @@ class ShadowingGravityMonitorTerm(MonitorTerm):
                 "pg_dist_currently": self._pg_diff_currently.nanmean().item(),
                 "pg_dist_max": self._pg_diff_max.max().item(),
             }
+
+
+class BaseQuaternionMonitorTerm(MonitorTerm):
+    """Logs the robot's base quaternion (x, y, z, w) mean across environments."""
+
+    def __init__(self, cfg: MonitorTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        if "robot_cfg" not in self.cfg.params:
+            self.cfg.params["robot_cfg"] = SceneEntityCfg("robot")
+
+    def get_log(self, is_episode=False) -> dict[str, float | torch.Tensor]:
+        if is_episode:
+            return {}
+        asset: Articulation = self._env.scene[self.cfg.params["robot_cfg"].name]
+        quat = asset.data.root_quat_w.torch
+        return {
+            "x": quat[:, 0].mean().item(),
+            "y": quat[:, 1].mean().item(),
+            "z": quat[:, 2].mean().item(),
+            "w": quat[:, 3].mean().item(),
+        }
