@@ -218,6 +218,18 @@ APP_CFGS = [
         (4.0, 0.75, 1.0),
         (0.0, 0.75, 0.0),
     ),
+    (
+        "instinctlab.tasks.shadowing.supermimic.config.g1.supermimic_plane_cfg",
+        "G1SuperMimicEnvCfg_PLAY",
+        (4.0, 0.75, 1.0),
+        (0.0, 0.75, 0.0),
+    ),
+    (
+        "instinctlab.tasks.shadowing.supermimic.config.g1.instanttrack_plane_cfg",
+        "G1InstantTrackEnvCfg_PLAY",
+        (4.0, 0.75, 1.0),
+        (0.0, 0.75, 0.0),
+    ),
 ]
 
 

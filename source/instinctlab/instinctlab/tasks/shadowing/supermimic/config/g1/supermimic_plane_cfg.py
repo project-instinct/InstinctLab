@@ -27,6 +27,8 @@ The scene must be built at class-definition time (not in ``__post_init__``): the
 
 import os
 
+from isaaclab_visualizers.kit import KitBackendCfg
+
 from isaaclab.envs import mdp
 from isaaclab.managers import EventTermCfg
 from isaaclab.managers import ObservationGroupCfg as ObsGroupCfg
@@ -34,10 +36,15 @@ from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils.configclass import configclass
 from isaaclab.utils.noise import UniformNoiseCfg
+from isaaclab.visualizers import VisualizerCfg, WindowCfg
 
 import instinctlab.envs.mdp as instinct_mdp
 import instinctlab.tasks.shadowing.beyondmimic.beyondmimic_env_cfg as beyondmimic_cfg
-from instinctlab.assets.unitree_g1 import G1_29DOF_POLICY_JOINT_ORDER_V1, G1_29DOF_TORSOBASE_POPSICLE_CFG
+from instinctlab.assets.unitree_g1 import (
+    G1_29DOF_POLICY_JOINT_ORDER_V1,
+    G1_29DOF_TORSOBASE_POPSICLE_CFG,
+    G1_REFERENCE_CFG,
+)
 from instinctlab.motion_reference import MotionReferenceManagerCfg
 from instinctlab.motion_reference.motion_files.amass_motion_cfg import AmassMotionCfg as AmassMotionCfgBase
 from instinctlab.motion_reference.utils import motion_interpolate_bilinear
@@ -46,6 +53,7 @@ from instinctlab.tasks.shadowing.supermimic.config.g1.supermimic_rewards_cfg imp
     SuperMimicPaperTerminationsCfg,
     SuperMimicRewardsCfg,
 )
+from instinctlab.tasks.utils.backends import backend_viewers
 from instinctlab.utils.config import set_cfg_joint_order
 
 G1_CFG = G1_29DOF_TORSOBASE_POPSICLE_CFG
@@ -370,3 +378,47 @@ class G1SuperMimicEnvCfg(G1BeyondMimicPlaneEnvCfg):
         # The parent names the run before the overrides above, so its tags (``_linVelObs``, no
         # ``_noPush``) would describe a different MDP than this one.
         self.run_name = f"G1SuperMimic_{MOTION_NAME}_{self.super_mimic_design}"
+
+
+def _supermimic_play_scene_cfg() -> beyondmimic_cfg.BeyondMimicSceneCfg:
+    return beyondmimic_cfg.BeyondMimicSceneCfg(
+        num_envs=1,
+        env_spacing=2.5,
+        robot=G1_CFG.replace(prim_path="{ENV_REGEX_NS}/Robot"),
+        robot_reference=G1_REFERENCE_CFG.replace(prim_path="{ENV_REGEX_NS}/RobotReference"),
+        motion_reference=motion_reference_cfg.replace(
+            debug_vis=True,
+        ),
+    )
+
+
+def _apply_supermimic_play_cfg(cfg: G1SuperMimicEnvCfg) -> None:
+    cfg.sim.visualizer_cfgs = backend_viewers(
+        VisualizerCfg(
+            backend=KitBackendCfg(origin_type="asset", origin_track_path="robot"),
+            eye=(4.0, 0.75, 1.0),
+            lookat=(0.0, 0.75, 0.0),
+            window=WindowCfg(size=(1280, 720)),
+        )
+    )
+    cfg.scene.motion_reference.symmetric_augmentation_joint_mapping = None
+    cfg.scene.motion_reference.visualizing_marker_types = ["relative_links"]
+    cfg.events.return_based_reset_sampling = None
+    cfg.observations.policy.enable_corruption = False
+
+    cfg.episode_length_s = 6000.0
+    motion = cfg.scene.motion_reference.motion_buffers[MOTION_NAME]
+    motion.motion_start_from_middle_range = [0.0, 0.0]
+    motion.motion_bin_length_s = None
+    motion.env_starting_stub_sampling_strategy = "independent"
+
+
+@configclass
+class G1SuperMimicEnvCfg_PLAY(G1SuperMimicEnvCfg):
+    """G1 SuperMimic plane environment configuration for playing/evaluation."""
+
+    scene: beyondmimic_cfg.BeyondMimicSceneCfg = _supermimic_play_scene_cfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        _apply_supermimic_play_cfg(self)
